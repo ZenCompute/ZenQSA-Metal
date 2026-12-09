@@ -1,6 +1,6 @@
 # ZenQSA-Metal
 
-**Fast long-context Qwen4 QSA kernels for Apple Silicon (Metal 4 / M3–M5)** — the Apple Silicon counterpart to [**ZenQSA**](https://github.com/ZenCompute/ZenQSA) (NVIDIA Blackwell RTX 5090 / [sgl-project/sglang#55960](https://github.com/sgl-project/sglang/pull/55960)), with standalone zero-dependency Metal 4 kernels and ready-to-apply upstream patches for [**Splash**](https://github.com/incoai/splash).
+**Fast long-context Qwen4 QSA kernels for Apple Silicon (Metal 4 / M3–M5)** — the Apple Silicon counterpart to [**ZenQSA**](https://github.com/ZenCompute/ZenQSA) (NVIDIA Blackwell RTX 5090 / [sgl-project/sglang#55960](https://github.com/sgl-project/sglang/pull/55960)), with standalone zero-dependency Metal 4 kernels and upstream integration for [**Splash**](https://github.com/incoai/splash) (upstream PR: [incoai/splash#1088](https://github.com/incoai/splash/pull/1088)).
 
 <p align="center">
   <img src="assets/benchmark_m5_pro.png" alt="ZenQSA-Metal Apple M5 Pro End-to-End QSA Layer Benchmark Summary" width="100%" />
