@@ -2,6 +2,10 @@
 
 **End-to-end Apple Silicon Metal 4 MPP kernels for Qwen4 QSA (Sparse Attention + Block Indexer)** — the Apple Silicon counterpart to [**ZenQSA**](https://github.com/ZenCompute/ZenQSA) (NVIDIA Blackwell SM120 / [sgl-project/sglang#55960](https://github.com/sgl-project/sglang/pull/55960)), with self-contained standalone Metal 4 kernels, an FP64 CPU verification oracle, an 8K–256K benchmark harness, and ready-to-apply upstream patches & RFC for [**incoai/splash**](https://github.com/incoai/splash).
 
+<p align="center">
+  <img src="assets/benchmark_m5_pro.png" alt="ZenQSA-Metal Apple M5 Pro End-to-End QSA Layer Benchmark Summary" width="100%" />
+</p>
+
 > **Why It Matters (TL;DR)**
 > - **Long-context Qwen4 on Mac stops getting sluggish at 128K–256K**: feeding an entire repository or long document into local Qwen4 speeds up context lookup by **2×+** and full sparse-attention layers by **1.46×–1.66×** on M5 Pro (saving **115–250 ms per 2K chunk** at 256K).
 > - **Zero quality trade-off**: context selection is **100% bit-for-bit identical** to baseline, and INT8-query attention matches FP64 reference at **`0.999996+` cosine**.
@@ -144,6 +148,9 @@ Measured via `./build/bench_qsa_metal build/zen_qsa.metallib` (interleaved round
 
 ```text
 ZenQSA-Metal/
+├── assets/
+│   ├── benchmark_m5_pro.png         # Hero 3-panel M5 Pro benchmark comparison chart
+│   └── plot_benchmarks.py           # Reproducible Matplotlib script for benchmark_m5_pro.png
 ├── kernels/
 │   ├── qsa_types.h                  # Shared Metal 4 / C++20 ABI & QSA geometry constants
 │   ├── qsa_sparse_attention.metal   # Standalone Metal 4 MPP sparse attention (q8_scalar, q8_vec, q8q, reduce)
