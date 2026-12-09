@@ -1,0 +1,7 @@
+build/
+*.air
+*.metallib
+*.o
+.DS_Store
+*.jsonl
+logs/

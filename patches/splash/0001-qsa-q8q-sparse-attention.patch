@@ -1,0 +1,629 @@
+From 0ce5d3d9c87e3a7b8933555e115ed0f4e6d5d966 Mon Sep 17 00:00:00 2001
+From: Yingwei Song <yingwei@Yingweis-MacBook-Pro.attlocal.net>
+Date: Tue, 8 Dec 2026 19:50:33 -0800
+Subject: [PATCH 1/2] Enable INT8-query (q8q) sparse QSA attention kernels on
+ Apple10/11
+
+---
+ dev/tests/engine/execution_plans_test.cc      |   2 +-
+ dev/tests/engine/kernel_selection_golden.txt  |  84 ++++++-------
+ dev/tests/engine/paged_attention_plan_test.mm |  26 +++-
+ .../engine/q8_flash_attention_metal_test.mm   |   3 +-
+ .../kernels/common/sparse_attention_tile.h    | 115 ++++++++++++++----
+ .../kernels/shared/sparse_attention.metal     |  39 +++---
+ runtime/ops/PagedAttention.cpp                |  15 +--
+ 7 files changed, 182 insertions(+), 102 deletions(-)
+
+diff --git a/dev/tests/engine/execution_plans_test.cc b/dev/tests/engine/execution_plans_test.cc
+index ee26637..138fb88 100644
+--- a/dev/tests/engine/execution_plans_test.cc
++++ b/dev/tests/engine/execution_plans_test.cc
+@@ -634,7 +634,7 @@ void precisionLineNamesWhatThePlansSelect() {
+           std::cerr << where << (format == kv::Format::Int8 ? "int8" : "bf16") << " pages: " << error.what() << '\n';
+           continue;
+         }
+-        require(!queries || (family >= 10 && format == kv::Format::Int8 && model.kvLayout().reads != kv::Reads::SelectedBlocks),
++        require(!queries || (family >= 10 && format == kv::Format::Int8),
+                 where + "a plan scored INT8 queries where none may");
+         const std::string before = plans.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative);
+         require(!names(before, "prefill chunks") && !names(before, "PQ2_0") &&
+diff --git a/dev/tests/engine/kernel_selection_golden.txt b/dev/tests/engine/kernel_selection_golden.txt
+index 506f7e4..abb4723 100644
+--- a/dev/tests/engine/kernel_selection_golden.txt
++++ b/dev/tests/engine/kernel_selection_golden.txt
+@@ -4,22 +4,22 @@
+ 10,10 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
+ 10,10 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
+ 10,10 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
+-10,10 attention-prefill Qwen3.8-Flash-Next 7097299c562168f5
+-10,10 attention-prefill Qwen4-35B-A3B 1c908d0b4606e57d
++10,10 attention-prefill Qwen3.8-Flash-Next 226df55d7f7a12bf
++10,10 attention-prefill Qwen4-35B-A3B 66370bd09bfcaf6b
+ 10,10 attention-verify Flint bee1d33d4ead2e19
+ 10,10 attention-verify Inkling-2-Mini f9735be4078527cf
+ 10,10 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
+ 10,10 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
+ 10,10 attention-verify Qwen3.8-27B 67783780289e815f
+-10,10 attention-verify Qwen3.8-Flash-Next 6299367198724575
+-10,10 attention-verify Qwen4-35B-A3B ff45bdfefbc9eb6d
++10,10 attention-verify Qwen3.8-Flash-Next 5c4fcc887ccfa31b
++10,10 attention-verify Qwen4-35B-A3B e0399cdb62e98997
+ 10,10 attention-verify-wide Flint 5393d267b36f1795
+ 10,10 attention-verify-wide Inkling-2-Mini b28392a99e626229
+ 10,10 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
+ 10,10 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
+ 10,10 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
+-10,10 attention-verify-wide Qwen3.8-Flash-Next 1bfe53107111d9eb
+-10,10 attention-verify-wide Qwen4-35B-A3B 71b1bb868b2e0d05
++10,10 attention-verify-wide Qwen3.8-Flash-Next 884198e0de4a26a1
++10,10 attention-verify-wide Qwen4-35B-A3B b172d065f4b6ca69
+ 10,10 attention-workspace Flint 647741642204c52d
+ 10,10 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+ 10,10 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+@@ -370,22 +370,22 @@
+ 10,16 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
+ 10,16 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
+ 10,16 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
+-10,16 attention-prefill Qwen3.8-Flash-Next 7097299c562168f5
+-10,16 attention-prefill Qwen4-35B-A3B 1c908d0b4606e57d
++10,16 attention-prefill Qwen3.8-Flash-Next 226df55d7f7a12bf
++10,16 attention-prefill Qwen4-35B-A3B 66370bd09bfcaf6b
+ 10,16 attention-verify Flint bee1d33d4ead2e19
+ 10,16 attention-verify Inkling-2-Mini 8f4b621a120b6ea4
+ 10,16 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
+ 10,16 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
+ 10,16 attention-verify Qwen3.8-27B 67783780289e815f
+-10,16 attention-verify Qwen3.8-Flash-Next 6299367198724575
+-10,16 attention-verify Qwen4-35B-A3B ff45bdfefbc9eb6d
++10,16 attention-verify Qwen3.8-Flash-Next 5c4fcc887ccfa31b
++10,16 attention-verify Qwen4-35B-A3B e0399cdb62e98997
+ 10,16 attention-verify-wide Flint 5393d267b36f1795
+ 10,16 attention-verify-wide Inkling-2-Mini 32a311e539384819
+ 10,16 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
+ 10,16 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
+ 10,16 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
+-10,16 attention-verify-wide Qwen3.8-Flash-Next 1bfe53107111d9eb
+-10,16 attention-verify-wide Qwen4-35B-A3B 71b1bb868b2e0d05
++10,16 attention-verify-wide Qwen3.8-Flash-Next 884198e0de4a26a1
++10,16 attention-verify-wide Qwen4-35B-A3B b172d065f4b6ca69
+ 10,16 attention-workspace Flint 647741642204c52d
+ 10,16 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+ 10,16 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+@@ -736,22 +736,22 @@
+ 10,20 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
+ 10,20 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
+ 10,20 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
+-10,20 attention-prefill Qwen3.8-Flash-Next 7097299c562168f5
+-10,20 attention-prefill Qwen4-35B-A3B 1c908d0b4606e57d
++10,20 attention-prefill Qwen3.8-Flash-Next 226df55d7f7a12bf
++10,20 attention-prefill Qwen4-35B-A3B 66370bd09bfcaf6b
+ 10,20 attention-verify Flint bee1d33d4ead2e19
+ 10,20 attention-verify Inkling-2-Mini 8faa19f5de886702
+ 10,20 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
+ 10,20 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
+ 10,20 attention-verify Qwen3.8-27B 67783780289e815f
+-10,20 attention-verify Qwen3.8-Flash-Next 6299367198724575
+-10,20 attention-verify Qwen4-35B-A3B ff45bdfefbc9eb6d
++10,20 attention-verify Qwen3.8-Flash-Next 5c4fcc887ccfa31b
++10,20 attention-verify Qwen4-35B-A3B e0399cdb62e98997
+ 10,20 attention-verify-wide Flint 5393d267b36f1795
+ 10,20 attention-verify-wide Inkling-2-Mini 1b489641513fed49
+ 10,20 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
+ 10,20 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
+ 10,20 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
+-10,20 attention-verify-wide Qwen3.8-Flash-Next 1bfe53107111d9eb
+-10,20 attention-verify-wide Qwen4-35B-A3B 71b1bb868b2e0d05
++10,20 attention-verify-wide Qwen3.8-Flash-Next 884198e0de4a26a1
++10,20 attention-verify-wide Qwen4-35B-A3B b172d065f4b6ca69
+ 10,20 attention-workspace Flint 647741642204c52d
+ 10,20 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+ 10,20 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+@@ -1102,22 +1102,22 @@
+ 10,32 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
+ 10,32 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
+ 10,32 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
+-10,32 attention-prefill Qwen3.8-Flash-Next 7097299c562168f5
+-10,32 attention-prefill Qwen4-35B-A3B 1c908d0b4606e57d
++10,32 attention-prefill Qwen3.8-Flash-Next 226df55d7f7a12bf
++10,32 attention-prefill Qwen4-35B-A3B 66370bd09bfcaf6b
+ 10,32 attention-verify Flint bee1d33d4ead2e19
+ 10,32 attention-verify Inkling-2-Mini de1aea666eaec95a
+ 10,32 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
+ 10,32 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
+ 10,32 attention-verify Qwen3.8-27B 67783780289e815f
+-10,32 attention-verify Qwen3.8-Flash-Next 6299367198724575
+-10,32 attention-verify Qwen4-35B-A3B ff45bdfefbc9eb6d
++10,32 attention-verify Qwen3.8-Flash-Next 5c4fcc887ccfa31b
++10,32 attention-verify Qwen4-35B-A3B e0399cdb62e98997
+ 10,32 attention-verify-wide Flint 5393d267b36f1795
+ 10,32 attention-verify-wide Inkling-2-Mini e131c71056d00183
+ 10,32 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
+ 10,32 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
+ 10,32 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
+-10,32 attention-verify-wide Qwen3.8-Flash-Next 1bfe53107111d9eb
+-10,32 attention-verify-wide Qwen4-35B-A3B 71b1bb868b2e0d05
++10,32 attention-verify-wide Qwen3.8-Flash-Next 884198e0de4a26a1
++10,32 attention-verify-wide Qwen4-35B-A3B b172d065f4b6ca69
+ 10,32 attention-workspace Flint 647741642204c52d
+ 10,32 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+ 10,32 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+@@ -1468,22 +1468,22 @@
+ 10,40 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
+ 10,40 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
+ 10,40 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
+-10,40 attention-prefill Qwen3.8-Flash-Next 7097299c562168f5
+-10,40 attention-prefill Qwen4-35B-A3B 1c908d0b4606e57d
++10,40 attention-prefill Qwen3.8-Flash-Next 226df55d7f7a12bf
++10,40 attention-prefill Qwen4-35B-A3B 66370bd09bfcaf6b
+ 10,40 attention-verify Flint bee1d33d4ead2e19
+ 10,40 attention-verify Inkling-2-Mini 7f19c75c22d804a2
+ 10,40 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
+ 10,40 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
+ 10,40 attention-verify Qwen3.8-27B 67783780289e815f
+-10,40 attention-verify Qwen3.8-Flash-Next 6299367198724575
+-10,40 attention-verify Qwen4-35B-A3B ff45bdfefbc9eb6d
++10,40 attention-verify Qwen3.8-Flash-Next 5c4fcc887ccfa31b
++10,40 attention-verify Qwen4-35B-A3B e0399cdb62e98997
+ 10,40 attention-verify-wide Flint 5393d267b36f1795
+ 10,40 attention-verify-wide Inkling-2-Mini d1339653d4581661
+ 10,40 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
+ 10,40 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
+ 10,40 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
+-10,40 attention-verify-wide Qwen3.8-Flash-Next 1bfe53107111d9eb
+-10,40 attention-verify-wide Qwen4-35B-A3B 71b1bb868b2e0d05
++10,40 attention-verify-wide Qwen3.8-Flash-Next 884198e0de4a26a1
++10,40 attention-verify-wide Qwen4-35B-A3B b172d065f4b6ca69
+ 10,40 attention-workspace Flint 647741642204c52d
+ 10,40 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+ 10,40 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+@@ -1834,22 +1834,22 @@
+ 11,12 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
+ 11,12 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
+ 11,12 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
+-11,12 attention-prefill Qwen3.8-Flash-Next 7097299c562168f5
+-11,12 attention-prefill Qwen4-35B-A3B 1c908d0b4606e57d
++11,12 attention-prefill Qwen3.8-Flash-Next 226df55d7f7a12bf
++11,12 attention-prefill Qwen4-35B-A3B 66370bd09bfcaf6b
+ 11,12 attention-verify Flint bee1d33d4ead2e19
+ 11,12 attention-verify Inkling-2-Mini 114c88b484e7709b
+ 11,12 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
+ 11,12 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
+ 11,12 attention-verify Qwen3.8-27B 67783780289e815f
+-11,12 attention-verify Qwen3.8-Flash-Next 6299367198724575
+-11,12 attention-verify Qwen4-35B-A3B ff45bdfefbc9eb6d
++11,12 attention-verify Qwen3.8-Flash-Next 5c4fcc887ccfa31b
++11,12 attention-verify Qwen4-35B-A3B e0399cdb62e98997
+ 11,12 attention-verify-wide Flint 5393d267b36f1795
+ 11,12 attention-verify-wide Inkling-2-Mini b28392a99e626229
+ 11,12 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
+ 11,12 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
+ 11,12 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
+-11,12 attention-verify-wide Qwen3.8-Flash-Next 1bfe53107111d9eb
+-11,12 attention-verify-wide Qwen4-35B-A3B 71b1bb868b2e0d05
++11,12 attention-verify-wide Qwen3.8-Flash-Next 884198e0de4a26a1
++11,12 attention-verify-wide Qwen4-35B-A3B b172d065f4b6ca69
+ 11,12 attention-workspace Flint 647741642204c52d
+ 11,12 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+ 11,12 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+@@ -2200,22 +2200,22 @@
+ 11,20 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
+ 11,20 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
+ 11,20 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
+-11,20 attention-prefill Qwen3.8-Flash-Next 7097299c562168f5
+-11,20 attention-prefill Qwen4-35B-A3B 1c908d0b4606e57d
++11,20 attention-prefill Qwen3.8-Flash-Next 226df55d7f7a12bf
++11,20 attention-prefill Qwen4-35B-A3B 66370bd09bfcaf6b
+ 11,20 attention-verify Flint bee1d33d4ead2e19
+ 11,20 attention-verify Inkling-2-Mini 8faa19f5de886702
+ 11,20 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
+ 11,20 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
+ 11,20 attention-verify Qwen3.8-27B 67783780289e815f
+-11,20 attention-verify Qwen3.8-Flash-Next 6299367198724575
+-11,20 attention-verify Qwen4-35B-A3B ff45bdfefbc9eb6d
++11,20 attention-verify Qwen3.8-Flash-Next 5c4fcc887ccfa31b
++11,20 attention-verify Qwen4-35B-A3B e0399cdb62e98997
+ 11,20 attention-verify-wide Flint 5393d267b36f1795
+ 11,20 attention-verify-wide Inkling-2-Mini 1b489641513fed49
+ 11,20 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
+ 11,20 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
+ 11,20 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
+-11,20 attention-verify-wide Qwen3.8-Flash-Next 1bfe53107111d9eb
+-11,20 attention-verify-wide Qwen4-35B-A3B 71b1bb868b2e0d05
++11,20 attention-verify-wide Qwen3.8-Flash-Next 884198e0de4a26a1
++11,20 attention-verify-wide Qwen4-35B-A3B b172d065f4b6ca69
+ 11,20 attention-workspace Flint 647741642204c52d
+ 11,20 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+ 11,20 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+diff --git a/dev/tests/engine/paged_attention_plan_test.mm b/dev/tests/engine/paged_attention_plan_test.mm
+index e9e49f1..8fb1182 100644
+--- a/dev/tests/engine/paged_attention_plan_test.mm
++++ b/dev/tests/engine/paged_attention_plan_test.mm
+@@ -257,15 +257,19 @@ void checkGrouping(uint32_t queryHeads, kv::Layout layout) {
+ // entries) where some tile's splits read at least the threshold's pages
+ // each, a command's sequences sharing the choice: at 8, a lane's 32 splits
+ // read 7 pages after 7160 tokens and 8 after 7161, a 64-row chunk's 4 splits
+-// 7 after 832 tokens and 8 after 833. BF16 pages, selected blocks and int8
+-// activations off never do.
++// 7 after 832 tokens and 8 after 833. BF16 pages and int8 activations off
++// never do.
+ void checkInt8Queries(uint32_t queryHeads, kv::Layout layout) {
++  const bool sparse = selectsBlocks(layout);
+   const std::string split = pipelineName(true, queryHeads, layout);
+   std::string int8Split = split;
+-  if (layout.format == kv::Format::Int8 && !selectsBlocks(layout)) int8Split.replace(int8Split.find("q8_"), 3, "q8q_");
++  if (layout.format == kv::Format::Int8) int8Split.replace(int8Split.find("q8_"), 3, "q8q_");
+   constexpr ops::AttentionCalibration fromEight = attentionRow(8);
++  const auto plan = [&](std::vector<kv::ChunkedPrefillParams> sequences, ops::Int8Activations int8) {
++    return planOf(sequences, queryHeads, layout, int8, 4 * ops::kAttentionSequenceSplits, fromEight);
++  };
+   const auto after = [&](std::vector<kv::ChunkedPrefillParams> sequences, ops::Int8Activations int8) {
+-    return planOf(sequences, queryHeads, layout, int8, 4 * ops::kAttentionSequenceSplits, fromEight).splitPipeline();
++    return plan(std::move(sequences), int8).splitPipeline();
+   };
+   require(after({sequenceOf(7160, 8)}, kInt8) == split &&
+               after({sequenceOf(7160, 8), sequenceOf(7161, 8)}, kInt8) == int8Split &&
+@@ -274,6 +278,15 @@ void checkInt8Queries(uint32_t queryHeads, kv::Layout layout) {
+           "INT8 queries do not follow the pages the longest split reads");
+   require(after({sequenceOf(7160, 8), sequenceOf(7161, 8)}, kBf16) == split && after({sequenceOf(833, 64)}, kBf16) == split,
+           "INT8 queries ran with int8 activations off");
++  if (sparse) {
++    const std::string located = locatedSplitName(queryHeads, layout);
++    std::string int8Located = located;
++    if (layout.format == kv::Format::Int8) int8Located.replace(int8Located.find("q8_"), 3, "q8q_");
++    require(plan({sequenceOf(7160, 8)}, kInt8).splitPipeline(true) == located &&
++                plan({sequenceOf(7161, 8)}, kInt8).splitPipeline(true) == int8Located &&
++                plan({sequenceOf(7161, 8)}, kBf16).splitPipeline(true) == located,
++            "located sparse INT8 queries do not follow the split threshold");
++  }
+ }
+ 
+ // The attention layer under test is the second of a pool's two, so its region
+@@ -991,9 +1004,9 @@ void checkStagedPrefill(metal::MetalBackend &backend, uint32_t heads, kv::Layout
+ // every third entry and the blocks the step writes left to the page table
+ // (SPLASH_ATTENTION_PAGED), attend as the lists alone did before the move,
+ // bit for bit. Locations past a list's count name no page of the cache.
+-void checkLocations(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout) {
++void checkLocations(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout, uint32_t history = 1023) {
+   constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS, kPageBlocks = kv::kPageTokens / kBlockTokens;
+-  auto data = makeCase(backend, heads, layout, lanesOf(3, kLaneRows, 1023));
++  auto data = makeCase(backend, heads, layout, lanesOf(3, kLaneRows, history));
+   setQsaMasks(data);
+   const std::vector<uint16_t> baseline = run(backend, data);
+   std::optional<HostKvExtents> cache;
+@@ -2344,6 +2357,7 @@ int main(int argc, char **argv) {
+           checkReference(lanesCase, run(backend, lanesCase));
+           std::cout << "paged sparse attention: format=" << kv::formatName(format) << " PASS\n";
+           checkLocations(backend, heads, layout);
++          if (format == kv::Format::Int8) checkLocations(backend, heads, layout, 8192);
+         }
+         for (const auto [history, rows] : std::array<std::array<uint32_t, 2>, 2>{{{6145, 77}, {4096, 130}}}) {
+           checkStagedPrefill(backend, heads, layout, history, rows, false);
+diff --git a/dev/tests/engine/q8_flash_attention_metal_test.mm b/dev/tests/engine/q8_flash_attention_metal_test.mm
+index 7f83038..5f90319 100644
+--- a/dev/tests/engine/q8_flash_attention_metal_test.mm
++++ b/dev/tests/engine/q8_flash_attention_metal_test.mm
+@@ -80,8 +80,7 @@ Layout layout() const {
+   std::vector<Shape> shapes;
+   for (const splash::test::AttentionGeometry &geometry : splash::test::familyAttentionGeometries()) {
+     shapes.push_back({geometry.kvHeads, geometry.queryHeads / geometry.kvHeads, geometry.reads});
+-    if (geometry.reads == splash::kv::Reads::EveryPage)
+-      shapes.push_back({geometry.kvHeads, geometry.queryHeads / geometry.kvHeads, geometry.reads, true});
++    shapes.push_back({geometry.kvHeads, geometry.queryHeads / geometry.kvHeads, geometry.reads, true});
+   }
+   return shapes;
+ }();
+diff --git a/runtime/metal/kernels/common/sparse_attention_tile.h b/runtime/metal/kernels/common/sparse_attention_tile.h
+index 5d9639e..b40bef0 100644
+--- a/runtime/metal/kernels/common/sparse_attention_tile.h
++++ b/runtime/metal/kernels/common/sparse_attention_tile.h
+@@ -141,17 +141,16 @@ inline void splash_sparse_gather(
+ // path or, through a list, one its row mask (`attended`, the indexer's of
+ // the tile's rows) leaves out; rows past the tile's active ones mirror the
+ // last active row.
+-template <uint QueryHeadsPerKVHead, uint Tokens, uint HeadDim, bool Quantized>
++template <uint QueryHeadsPerKVHead, uint Tokens, uint HeadDim, bool Quantized, typename Score = float>
+ inline void splash_sparse_softmax_lane(
+-    threadgroup const float *scores, threadgroup bfloat *probabilities,
++    threadgroup const Score *scores, threadgroup bfloat *probabilities,
+     threadgroup float *row_max, threadgroup float *row_sum,
+     threadgroup float *previous_scale, threadgroup atomic_uint *rescale,
+     threadgroup const float *key_scales, threadgroup const float *value_scales,
+-    threadgroup const uint *entries, uint first_position, uint active_rows,
++    threadgroup const uint *entries, float score_scale, uint first_position, uint active_rows,
+     SplashAttentionTree tree, device const uint *attended, uint lane_index) {
+   constexpr uint TokensPerLane = 8;
+   constexpr uint LanesPerRow = Tokens / TokensPerLane;
+-  constexpr float Scale = splash_attention_scale<HeadDim>();
+   static_assert(TokensPerLane == 2 * SplashSparseBlockTokens, "a lane's tokens are two blocks");
+   static_assert(LanesPerRow == 2 || LanesPerRow == 4, "a row's lanes shuffle as a pair or a quad");
+   const uint fused_row = lane_index / LanesPerRow;
+@@ -176,12 +175,25 @@ inline void splash_sparse_softmax_lane(
+         allowed |= 1u << (slot * SplashSparseBlockTokens + t);
+   }
+   float score[TokensPerLane];
+-#pragma unroll
+-  for (uint j = 0; j < TokensPerLane; ++j) {
+-    float value = scores[fused_row * Tokens + column + j];
+-    if constexpr (Quantized)
+-      value *= key_scales[column + j];
+-    score[j] = (allowed >> j) & 1u ? value * Scale : -INFINITY;
++  {
++    threadgroup const vec<Score, 4> *scores4 =
++        reinterpret_cast<threadgroup const vec<Score, 4> *>(scores + fused_row * Tokens + column);
++    float4 low = float4(scores4[0]), high = float4(scores4[1]);
++    if constexpr (Quantized) {
++      threadgroup const float4 *kscales4 = reinterpret_cast<threadgroup const float4 *>(key_scales + column);
++      low *= kscales4[0];
++      high *= kscales4[1];
++    }
++    low *= score_scale;
++    high *= score_scale;
++    score[0] = (allowed >> 0) & 1u ? low.x : -INFINITY;
++    score[1] = (allowed >> 1) & 1u ? low.y : -INFINITY;
++    score[2] = (allowed >> 2) & 1u ? low.z : -INFINITY;
++    score[3] = (allowed >> 3) & 1u ? low.w : -INFINITY;
++    score[4] = (allowed >> 4) & 1u ? high.x : -INFINITY;
++    score[5] = (allowed >> 5) & 1u ? high.y : -INFINITY;
++    score[6] = (allowed >> 6) & 1u ? high.z : -INFINITY;
++    score[7] = (allowed >> 7) & 1u ? high.w : -INFINITY;
+   }
+   float local_max = -INFINITY;
+ #pragma unroll
+@@ -212,13 +224,24 @@ inline void splash_sparse_softmax_lane(
+     if (scale != 1.0f)
+       atomic_store_explicit(rescale, 1u, memory_order_relaxed);
+   }
+-#pragma unroll
+-  for (uint j = 0; j < TokensPerLane; ++j) {
+-    float weighted = probability[j];
+-    if constexpr (Quantized)
+-      weighted = (allowed >> j) & 1u ? weighted * value_scales[column + j] : 0.0f;
+-    probabilities[fused_row * Tokens + column + j] = bfloat(weighted);
++  float4 low_scales(1.0f), high_scales(1.0f);
++  if constexpr (Quantized) {
++    threadgroup const float4 *vscales4 = reinterpret_cast<threadgroup const float4 *>(value_scales + column);
++    low_scales = vscales4[0];
++    high_scales = vscales4[1];
+   }
++  const float4 low((allowed >> 0) & 1u ? probability[0] * low_scales.x : 0.0f,
++                   (allowed >> 1) & 1u ? probability[1] * low_scales.y : 0.0f,
++                   (allowed >> 2) & 1u ? probability[2] * low_scales.z : 0.0f,
++                   (allowed >> 3) & 1u ? probability[3] * low_scales.w : 0.0f);
++  const float4 high((allowed >> 4) & 1u ? probability[4] * high_scales.x : 0.0f,
++                    (allowed >> 5) & 1u ? probability[5] * high_scales.y : 0.0f,
++                    (allowed >> 6) & 1u ? probability[6] * high_scales.z : 0.0f,
++                    (allowed >> 7) & 1u ? probability[7] * high_scales.w : 0.0f);
++  threadgroup bfloat4 *probabilities4 =
++      reinterpret_cast<threadgroup bfloat4 *>(probabilities + fused_row * Tokens + column);
++  probabilities4[0] = bfloat4(low);
++  probabilities4[1] = bfloat4(high);
+ }
+ 
+ // One tile over its split's run of its block list (`list`, `count` entries),
+@@ -240,7 +263,7 @@ inline void splash_sparse_softmax_lane(
+ // probabilities and values before PV; and PV's reads before the next step's
+ // entries and stage.
+ template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim,
+-          typename CacheElement, bool Located = false>
++          typename CacheElement, bool Located = false, bool Int8Queries = false>
+ inline void splash_sparse_attention_tile(
+     device bfloat *tile_queries, device const SplashKvPage *page_table,
+     SplashKvLayer kv, uint kv_head, uint first_position, uint active_rows,
+@@ -255,25 +278,45 @@ inline void splash_sparse_attention_tile(
+   constexpr ushort D = HeadDim;
+   constexpr bool Quantized = is_same<CacheElement, int8_t>::value;
+   constexpr uint AllRows = (1u << RowsPerTile) - 1u;
++  constexpr uint SoftmaxLanes = M * (N / 8);
++  constexpr bool TwoSoftmaxPasses = SoftmaxLanes > 256;
+   static_assert(RowsPerTile <= SPLASH_ATTENTION_BLOCK_ROW_BITS, "an entry has a bit per row");
++  static_assert(Quantized || !Int8Queries, "INT8 queries take INT8 keys");
++  static_assert(!Int8Queries || N / 8 == SplashAttentionLanesPerRow,
++                "INT8 query quantization and softmax share each row's lanes");
++  static_assert(SoftmaxLanes <= 512, "at most two softmax passes per threadgroup");
+   const uint per_split = splash_sparse_split_entries(count, splits);
+   const uint begin = split * per_split;
+   if (begin >= count)
+     return;
+   const uint end = min(count, begin + per_split);
+   const uint history = splash_sparse_history_blocks(first_position, active_rows);
++  using QueryElement = conditional_t<Int8Queries, int8_t, bfloat>;
++  using Score = conditional_t<Int8Queries, int, float>;
++  device QueryElement *queries;
++  float score_scale0 = splash_attention_scale<HeadDim>();
++  float score_scale1 = splash_attention_scale<HeadDim>();
++  if constexpr (Int8Queries) {
++    queries = reinterpret_cast<device int8_t *>(partials + slot * M * D);
++    score_scale0 *= splash_attention_query_codes<M, HeadDim>(tile_queries, queries, thread_index);
++    if constexpr (TwoSoftmaxPasses)
++      score_scale1 *= splash_attention_query_codes<M, HeadDim>(tile_queries, queries, thread_index + 256);
++  } else {
++    queries = tile_queries;
++  }
+   if (thread_index < M) {
+     scratch.row_max[thread_index] = -INFINITY;
+     scratch.row_sum[thread_index] = 0.0f;
+   }
+ 
+-  auto qt = tensor(tile_queries, dextents<int, 2>{D, M}, array<int, 2>{1, D});
+-  auto st = tensor(scratch.scores, dextents<int, 2>{N, M}, array<int, 2>{1, N});
++  threadgroup Score *step_score_tile = reinterpret_cast<threadgroup Score *>(scratch.scores);
++  auto qt = tensor(queries, dextents<int, 2>{D, M}, array<int, 2>{1, D});
++  auto st = tensor(step_score_tile, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+   auto pt = tensor(scratch.probabilities, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+   // The stage holds the step's keys, then its values, both [token][dimension].
+   tensor<threadgroup CacheElement, dextents<int, 2>, tensor_inline> kv_stage(
+       scratch.stage, dextents<int, 2>{D, N}, array<int, 2>{1, D});
+-  auto q0 = qt.slice<D, M>(0, 0);
++  auto q0 = qt.template slice<D, M>(0, 0);
+   auto p0 = pt.template slice<N, M>(0, 0);
+   auto stage0 = kv_stage.template slice<D, N>(0, 0);
+   const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(kv, kv_head);
+@@ -341,10 +384,17 @@ inline void splash_sparse_attention_tile(
+         scratch.value_scales[thread_index] = value_scale;
+       }
+     }
+-    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if constexpr (Int8Queries) {
++      if (step == begin)
++        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
++      else
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    } else {
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
+ 
+     auto step_scores = qk.template get_destination_cooperative_tensor<
+-        decltype(q0), decltype(stage0), float>();
++        decltype(q0), decltype(stage0), Score>();
+     qk.run(q0, stage0, step_scores);
+     step_scores.store(st.template slice<N, M>(0, 0));
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+@@ -353,11 +403,22 @@ inline void splash_sparse_attention_tile(
+     // the scores and scales.
+     splash_sparse_gather<KVHeads, HeadDim, CacheElement, N, Located>(scratch.stage, scratch.entries, scratch.pages,
+                                                                       places, addressing, true, thread_index);
+-    for (uint lane = thread_index; lane < M * N / 8; lane += 256)
+-      splash_sparse_softmax_lane<QueryHeadsPerKVHead, N, HeadDim, Quantized>(
+-          scratch.scores, scratch.probabilities, scratch.row_max, scratch.row_sum,
+-          scratch.previous_scale, &scratch.rescale, scratch.key_scales,
+-          scratch.value_scales, scratch.entries, first_position, active_rows, tree, attended, lane);
++    if constexpr (!TwoSoftmaxPasses) {
++      if (thread_index < SoftmaxLanes)
++        splash_sparse_softmax_lane<QueryHeadsPerKVHead, N, HeadDim, Quantized, Score>(
++            step_score_tile, scratch.probabilities, scratch.row_max, scratch.row_sum,
++            scratch.previous_scale, &scratch.rescale, scratch.key_scales,
++            scratch.value_scales, scratch.entries, score_scale0, first_position, active_rows, tree, attended,
++            thread_index);
++    } else {
++      for (uint lane = thread_index; lane < SoftmaxLanes; lane += 256) {
++        const float score_scale = lane < 256 ? score_scale0 : score_scale1;
++        splash_sparse_softmax_lane<QueryHeadsPerKVHead, N, HeadDim, Quantized, Score>(
++            step_score_tile, scratch.probabilities, scratch.row_max, scratch.row_sum,
++            scratch.previous_scale, &scratch.rescale, scratch.key_scales,
++            scratch.value_scales, scratch.entries, score_scale, first_position, active_rows, tree, attended, lane);
++      }
++    }
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+     if (atomic_load_explicit(&scratch.rescale, memory_order_relaxed)) {
+ #pragma unroll
+diff --git a/runtime/metal/kernels/shared/sparse_attention.metal b/runtime/metal/kernels/shared/sparse_attention.metal
+index 22d17b0..99a800c 100644
+--- a/runtime/metal/kernels/shared/sparse_attention.metal
++++ b/runtime/metal/kernels/shared/sparse_attention.metal
+@@ -136,8 +136,8 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
+ // a tree's rows that attend through them (ops::AttentionBlocks::rowMasks, a
+ // word per row of the command at the tree rows' places); the reduce binds the
+ // layout after its output.
+-#define SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Located,       \
+-                          Locations, LocationPages, Places)                    \
++#define SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Located,        \
++                          Int8Queries, Locations, LocationPages, Places)       \
+     constexpr uint Rows = SPLASH_ATTENTION_TILE_ROWS;                          \
+     threadgroup SplashSparseScratch<CacheElement, Rows * Group, HeadDim>       \
+         scratch;                                                               \
+@@ -155,7 +155,7 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
+         lists, counts, sequence.block_stride, sequence.block_list + tile_index, \
+         tile.first_position, tile.active_rows, Locations);                     \
+     splash_sparse_attention_tile<Heads, Group, Rows, HeadDim, CacheElement,    \
+-                                 Located>(                                     \
++                                 Located, Int8Queries>(                        \
+         queries + tile.offset,                                                 \
+         SPLASH_LANE_BINDING(s, page_table0, page_table1, page_table2,          \
+                             page_table3, page_table4, page_table5, page_table6, page_table7),                                      \
+@@ -170,7 +170,7 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
+             : nullptr,                                                         \
+         thread_index);
+ 
+-#define SPARSE_SPLIT(Name, Heads, Group, HeadDim, CacheElement)                \
++#define SPARSE_SPLIT(Name, Heads, Group, HeadDim, CacheElement, Int8Queries)   \
+   kernel void Name(                                                            \
+       device bfloat *queries [[buffer(0)]],                                    \
+       device float *partials [[buffer(1)]],                                    \
+@@ -187,14 +187,15 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
+       constant SplashAttentionParams &params [[buffer(16)]],                   \
+       uint3 group [[threadgroup_position_in_grid]],                            \
+       uint thread_index [[thread_index_in_threadgroup]]) {                     \
+-    SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, false, nullptr,     \
+-                      nullptr, nullptr)                                        \
++    SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, false, Int8Queries, \
++                      nullptr, nullptr, nullptr)                               \
+   }
+ 
+ // The located split binds the lists' locations and their pages after the
+ // row masks. The places of a step's blocks take threadgroup memory of their
+ // own.
+-#define SPARSE_LOCATED_SPLIT(Name, Heads, Group, HeadDim, CacheElement)        \
++#define SPARSE_LOCATED_SPLIT(Name, Heads, Group, HeadDim, CacheElement,        \
++                             Int8Queries)                                      \
+   kernel void Name(                                                            \
+       device bfloat *queries [[buffer(0)]],                                    \
+       device float *partials [[buffer(1)]],                                    \
+@@ -214,18 +215,22 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
+       uint3 group [[threadgroup_position_in_grid]],                            \
+       uint thread_index [[thread_index_in_threadgroup]]) {                     \
+     threadgroup uint places[SplashSparseStep<CacheElement>::Blocks];           \
+-    SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, true, locations,    \
+-                      location_pages, places)                                  \
++    SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, true, Int8Queries,  \
++                      locations, location_pages, places)                       \
+   }
+-SPARSE_SPLIT(attention_q8_sparse_kv2_g12_vt, 2, 12, 256, int8_t)
+-SPARSE_SPLIT(attention_bf16_sparse_kv2_g12_vt, 2, 12, 256, bfloat)
+-SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_kv2_g12_vt, 2, 12, 256, int8_t)
+-SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g12_vt, 2, 12, 256, bfloat)
++SPARSE_SPLIT(attention_q8_sparse_kv2_g12_vt, 2, 12, 256, int8_t, false)
++SPARSE_SPLIT(attention_q8q_sparse_kv2_g12_vt, 2, 12, 256, int8_t, true)
++SPARSE_SPLIT(attention_bf16_sparse_kv2_g12_vt, 2, 12, 256, bfloat, false)
++SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_kv2_g12_vt, 2, 12, 256, int8_t, false)
++SPARSE_LOCATED_SPLIT(attention_q8q_sparse_located_kv2_g12_vt, 2, 12, 256, int8_t, true)
++SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g12_vt, 2, 12, 256, bfloat, false)
+ // Qwen4-35B-A3B's group of eight over the same two KV heads (_kv2_g8_vt).
+-SPARSE_SPLIT(attention_q8_sparse_kv2_g8_vt, 2, 8, 256, int8_t)
+-SPARSE_SPLIT(attention_bf16_sparse_kv2_g8_vt, 2, 8, 256, bfloat)
+-SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_kv2_g8_vt, 2, 8, 256, int8_t)
+-SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g8_vt, 2, 8, 256, bfloat)
++SPARSE_SPLIT(attention_q8_sparse_kv2_g8_vt, 2, 8, 256, int8_t, false)
++SPARSE_SPLIT(attention_q8q_sparse_kv2_g8_vt, 2, 8, 256, int8_t, true)
++SPARSE_SPLIT(attention_bf16_sparse_kv2_g8_vt, 2, 8, 256, bfloat, false)
++SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_kv2_g8_vt, 2, 8, 256, int8_t, false)
++SPARSE_LOCATED_SPLIT(attention_q8q_sparse_located_kv2_g8_vt, 2, 8, 256, int8_t, true)
++SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g8_vt, 2, 8, 256, bfloat, false)
+ #undef SPARSE_LOCATED_SPLIT
+ #undef SPARSE_SPLIT
+ #undef SPARSE_SPLIT_BODY
+diff --git a/runtime/ops/PagedAttention.cpp b/runtime/ops/PagedAttention.cpp
+index 6abdd0a..6f04d03 100644
+--- a/runtime/ops/PagedAttention.cpp
++++ b/runtime/ops/PagedAttention.cpp
+@@ -263,20 +263,21 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
+     // (by its history it ran up to 47% slower: Qwen3.8-Flash-Next's 64-row
+     // chunk after 64K tokens), and a decode lane's one tile splits by its
+     // history, which caps how far a long list spreads.
+-    const uint64_t pages = sparse && tiles > 1
+-                               ? 0
+-                               : readPages(uint64_t{chunk.committed_tokens} + chunk.chunk_tokens,
+-                                           variant.windowTokens);
++    const uint64_t historyPages =
++        readPages(uint64_t{chunk.committed_tokens} + chunk.chunk_tokens, variant.windowTokens);
++    const uint64_t pages = sparse && tiles > 1 ? 0 : historyPages;
+     const uint32_t splits = attentionSplits(tiles, pages, variant.windowTokens, calibration.pagesPerSplit);
+-    splitReads = std::max(splitReads, (pages + splits - 1) / splits);
++    splitReads = std::max(splitReads, (historyPages + splits - 1) / splits);
+     plan.sequences_[plan.sequenceCount_++] = {chunk.chunk_tokens, chunk.committed_tokens, 0, splits};
+   }
+   const std::string suffix = splitSuffix(kernel, variant);
+-  const bool int8Queries = !sparse && int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
++  const bool int8Queries = int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
+                            splitReads >= calibration.int8QueriesFromPages;
+   plan.splitPipeline_ =
+       kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" : "_split"), suffix);
+-  if (sparse) plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
++  if (sparse)
++    plan.locatedSplitPipeline_ =
++        kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + "_sparse_located", kernel.suffix);
+   plan.reducePipeline_ =
+       kernelName(sparse ? "sparse_reduce" : "reduce", suffix + (kernel.sinks ? "_sinks" : ""));
+   group(plan);
+-- 
+2.54.0 (Apple Git-157)
+
