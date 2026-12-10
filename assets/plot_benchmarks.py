@@ -41,13 +41,14 @@ def main() -> None:
 
     # ------------------------------------------------------------------
     # Panel A: Qwen3.8-Flash-Next (24Q/2KV, 12 QSA layers) Prefill R=2048
+    # Measured vs Splash main (9075511, incl. #1041 4-barrier & #992 16 KiB tile)
     # ------------------------------------------------------------------
     ax = axes[0]
     ax.set_facecolor("#FFFFFF")
-    fn_base = np.array([20.382, 28.575, 42.274, 55.386])
-    fn_new = np.array([14.236, 19.745, 25.434, 34.594])
+    fn_base = np.array([19.653, 26.983, 37.707, 50.844])
+    fn_new = np.array([14.160, 18.228, 26.287, 33.921])
 
-    b_base = ax.bar(x - w / 2 - gap / 2, fn_base, w, label="Stock Splash (main)", color=C_BASE, zorder=3)
+    b_base = ax.bar(x - w / 2 - gap / 2, fn_base, w, label="Stock Splash (main 9075511)", color=C_BASE, zorder=3)
     b_new = ax.bar(x + w / 2 + gap / 2, fn_new, w, label="ZenQSA-Metal (q8q + tiled idx)", color=C_ZEN_BLUE, zorder=3)
 
     for i in range(len(ctxs)):
@@ -78,7 +79,7 @@ def main() -> None:
     ax.set_xticks(x)
     ax.set_xticklabels(ctxs, fontsize=9.8, fontweight="bold")
     ax.set_xlim(-0.55, 3.60)
-    ax.set_ylim(0, 68.0)
+    ax.set_ylim(0, 62.0)
     ax.yaxis.grid(True, linestyle="--", alpha=0.45, color="#CBD5E1", zorder=0)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
@@ -95,10 +96,10 @@ def main() -> None:
     # ------------------------------------------------------------------
     ax = axes[1]
     ax.set_facecolor("#FFFFFF")
-    q4_base = np.array([9.069, 13.759, 23.990, 34.178])
-    q4_new = np.array([8.054, 10.937, 16.452, 22.638])
+    q4_base = np.array([9.829, 13.500, 22.448, 32.465])
+    q4_new = np.array([8.448, 10.535, 15.658, 21.906])
 
-    b_base2 = ax.bar(x - w / 2 - gap / 2, q4_base, w, label="Stock Splash (main)", color=C_BASE, zorder=3)
+    b_base2 = ax.bar(x - w / 2 - gap / 2, q4_base, w, label="Stock Splash (main 9075511)", color=C_BASE, zorder=3)
     b_new2 = ax.bar(x + w / 2 + gap / 2, q4_new, w, label="ZenQSA-Metal (q8q + tiled idx)", color=C_ZEN_TEAL, zorder=3)
 
     for i in range(len(ctxs)):
@@ -129,7 +130,7 @@ def main() -> None:
     ax.set_xticks(x)
     ax.set_xticklabels(ctxs, fontsize=9.8, fontweight="bold")
     ax.set_xlim(-0.55, 3.60)
-    ax.set_ylim(0, 42.5)
+    ax.set_ylim(0, 40.5)
     ax.yaxis.grid(True, linestyle="--", alpha=0.45, color="#CBD5E1", zorder=0)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
@@ -142,21 +143,21 @@ def main() -> None:
     )
 
     # ------------------------------------------------------------------
-    # Panel C: 131K Prefill (R=2048) Component Stacked Breakdown
+    # Panel C: 258K Prefill (R=2048) Component Stacked Breakdown
     # ------------------------------------------------------------------
     ax = axes[2]
     ax.set_facecolor("#FFFFFF")
     arms = ["FlashNext\nStock", "FlashNext\nZenQSA", "Qwen4-35B\nStock", "Qwen4-35B\nZenQSA"]
-    idx_ms = np.array([9.786, 4.590, 9.925, 4.604])
-    attn_ms = np.array([30.780, 20.306, 13.108, 11.038])
-    tot_ms = np.array([42.274, 25.434, 23.990, 16.452])
+    idx_ms = np.array([19.505, 10.346, 18.005, 9.670])
+    attn_ms = np.array([30.835, 22.598, 14.328, 11.842])
+    tot_ms = np.array([50.844, 33.921, 32.465, 21.906])
     other_ms = tot_ms - idx_ms - attn_ms
 
     x3 = np.array([0.0, 0.85, 2.05, 2.90])
     w3 = 0.62
     ax.bar(x3, other_ms, w3, label="Proj / BlockList / Reduce", color=C_OTHER, edgecolor="#CBD5E1", linewidth=0.7, zorder=3)
-    ax.bar(x3, attn_ms, w3, bottom=other_ms, label="Sparse Attention (q8q: 1.19–1.52×)", color=C_ATTN, zorder=3)
-    ax.bar(x3, idx_ms, w3, bottom=other_ms + attn_ms, label="Block Indexer (tiled+2pass: 2.13–2.16×)", color=C_ZEN_BLUE, zorder=3)
+    ax.bar(x3, attn_ms, w3, bottom=other_ms, label="Sparse Attention (q8q: 1.21–1.36×)", color=C_ATTN, zorder=3)
+    ax.bar(x3, idx_ms, w3, bottom=other_ms + attn_ms, label="Block Indexer (tiled+2pass: 1.86–1.89×)", color=C_ZEN_BLUE, zorder=3)
 
     for i, tot in enumerate(tot_ms):
         if i == 1:
@@ -202,12 +203,12 @@ def main() -> None:
             fontweight="bold",
         )
 
-    ax.set_title("131K Layer Breakdown (Lower is Better)", fontsize=11.3, fontweight="bold", pad=10)
+    ax.set_title("258K Layer Breakdown (Lower is Better)", fontsize=11.3, fontweight="bold", pad=10)
     ax.set_ylabel("Single QSA Layer Time (ms)", fontsize=9.2, fontweight="bold")
     ax.set_xticks(x3)
     ax.set_xticklabels(arms, fontsize=8.8, fontweight="bold")
     ax.set_xlim(-0.55, 3.45)
-    ax.set_ylim(0, 56.0)
+    ax.set_ylim(0, 64.0)
     ax.yaxis.grid(True, linestyle="--", alpha=0.45, color="#CBD5E1", zorder=0)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)

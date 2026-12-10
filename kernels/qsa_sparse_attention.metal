@@ -11,7 +11,9 @@
 //   1. On-the-fly per-row INT8 query quantization (`q8q`) directly into the split's
 //      `partials` slot (zero extra workspace allocation).
 //   2. Register-held per-pass `score_scale` (+0 B TGEM: 21.6 KiB for G=8, 28.1 KiB for G=12).
-//   3. Step-0 overlapped `mem_device` barrier hiding query quantization visibility.
+//   3. 4-barrier overlapped metadata loading: pre-loads step 0 metadata and folds the
+//      one-time `mem_device` fence into that single pre-loop barrier (zero per-step
+//      branch), then overlaps next-step metadata loads with PV.
 //   4. Non-unrolled 2-pass softmax loop on M=96 (avoids M5 register pressure regression)
 //      with `vec<Score, 4>` / `float4` / `bfloat4` vectorized softmax.
 
@@ -371,9 +373,9 @@ inline void qsa_sparse_attention_impl(device bfloat *all_queries,
   constexpr ulong ScalePageStride = ulong(QSA_KV_HEADS) * QSA_PAGE_TOKENS;
   const ulong scale_head_offset = ulong(kv_head) * QSA_PAGE_TOKENS;
 
-  for (uint step = begin; step < end; step += kStepBlocks) {
+  auto load_step_meta = [&](uint step_base) {
     if (tid < kStepBlocks) {
-      const uint idx = step + tid;
+      const uint idx = step_base + tid;
       uint entry = QSA_NO_ENTRY;
       if (idx < end)
         entry = list ? list[idx] : ((idx << QSA_BLOCK_ROW_BITS) | AllRows);
@@ -384,10 +386,17 @@ inline void qsa_sparse_attention_impl(device bfloat *all_queries,
                                ? 0u
                                : page_table[(entry >> QSA_BLOCK_ROW_BITS) / QSA_PAGE_BLOCKS];
     }
-    if (tid == 0u)
-      atomic_store_explicit(&scratch.rescale, 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+  };
 
+  // Pre-load step 0 metadata and fold the one-time INT8 query `mem_device`
+  // visibility fence into this single pre-loop barrier (zero per-step branch).
+  load_step_meta(begin);
+  if (tid == 0u)
+    atomic_store_explicit(&scratch.rescale, 0u, memory_order_relaxed);
+  threadgroup_barrier(Int8Queries ? (mem_flags::mem_threadgroup | mem_flags::mem_device)
+                                  : mem_flags::mem_threadgroup);
+
+  for (uint step = begin; step < end; step += kStepBlocks) {
     qsa_gather_kv_stage<D>(scratch.stage, scratch.entries, scratch.pages, k_pages, kv_head, tid);
     if (tid < N) {
       const uint slot_idx = tid / QSA_BLOCK_TOKENS;
@@ -403,17 +412,9 @@ inline void qsa_sparse_attention_impl(device bfloat *all_queries,
       scratch.key_scales[tid] = ks;
       scratch.value_scales[tid] = vs;
     }
-
-    // Fold the one-time device visibility fence for INT8 query writes into step 0's
-    // existing pre-QK barrier so later steps pay zero device-fence overhead.
-    if constexpr (Int8Queries) {
-      if (step == begin)
-        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-      else
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    } else {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    if (tid == 0u)
+      atomic_store_explicit(&scratch.rescale, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     auto step_scores = qk.template get_destination_cooperative_tensor<decltype(q0), decltype(stage0), Score>();
     qk.run(q0, stage0, step_scores);
@@ -443,6 +444,11 @@ inline void qsa_sparse_attention_impl(device bfloat *all_queries,
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    // Overlap next step's metadata load alongside rescale + PV.
+    const bool has_next = step + kStepBlocks < end;
+    if (has_next)
+      load_step_meta(step + kStepBlocks);
+
     if (atomic_load_explicit(&scratch.rescale, memory_order_relaxed)) {
 #pragma unroll
       for (ushort i = 0; i < running.get_capacity(); ++i) {
@@ -454,7 +460,8 @@ inline void qsa_sparse_attention_impl(device bfloat *all_queries,
     }
 
     pv.run(p0, stage0, running);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (has_next)
+      threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   auto target = tensor(partials + slot * M * D, dextents<int, 2>{D, M}, array<int, 2>{1, D});

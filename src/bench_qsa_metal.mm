@@ -319,7 +319,7 @@ void run_block_indexer_bench(const MetalContext &ctx, int rounds) {
                                                 : QSA_SMALL_ROWS;
           const uint32_t row_tiles = (comp_rows + tile_rows - 1u) / tile_rows;
           const uint32_t steps = std::clamp<uint32_t>(
-              uint32_t((uint64_t(row_tiles) * block_tiles + 63u) / 64u), 1u, 8u);
+              uint32_t((uint64_t(row_tiles) * block_tiles + 255u) / 256u), 1u, 8u);
           const uint32_t bg = block_tiles ? (block_tiles + steps - 1u) / steps : 1u;
           [enc setComputePipelineState:pso];
           [enc setBuffer:buf_q offset:0 atIndex:0];

@@ -189,12 +189,14 @@ struct MetalContext {
     std::printf("Device : %s | Family: %s | MaxWorkingSet: %.1f GiB\n",
                 device.name.UTF8String, family, mem_gb);
     std::printf("TGEM   : GQA-8 q8=%lu B, q8q=%lu B | GQA-12 q8=%lu B, q8q=%lu B | "
-                "Indexer tiled64=%lu B, select2pass=%lu B\n",
+                "Indexer tiled64=%lu B, verify8=%lu B, verify16=%lu B, select2pass=%lu B\n",
                 (unsigned long)attn_q8_vec_g8.staticThreadgroupMemoryLength,
                 (unsigned long)attn_q8q_g8.staticThreadgroupMemoryLength,
                 (unsigned long)attn_q8_vec_g12.staticThreadgroupMemoryLength,
                 (unsigned long)attn_q8q_g12.staticThreadgroupMemoryLength,
                 (unsigned long)idx_score_tiled64.staticThreadgroupMemoryLength,
+                (unsigned long)idx_score_verify8.staticThreadgroupMemoryLength,
+                (unsigned long)idx_score_verify16.staticThreadgroupMemoryLength,
                 (unsigned long)idx_select_2pass.staticThreadgroupMemoryLength);
   }
 
@@ -288,6 +290,7 @@ inline void encode_indexer_optimized(id<MTLComputeCommandEncoder> enc,
 
   constexpr uint32_t kCacheFloats = 8u << 20;  // 32 MiB working set for `scores`
   constexpr uint32_t kMaxSteps = 8u;
+  constexpr uint32_t kMinScoreGroups = 256u;  // saturate up to 80-core Ultra GPUs at 32K
   const uint32_t cache_rows = max_blocks
       ? std::max<uint32_t>(QSA_PREFILL_ROWS,
                            (kCacheFloats / max_blocks / QSA_PREFILL_ROWS) * QSA_PREFILL_ROWS)
@@ -320,7 +323,8 @@ inline void encode_indexer_optimized(id<MTLComputeCommandEncoder> enc,
 
     const uint32_t row_tiles = (batch + tile_rows - 1u) / tile_rows;
     const uint32_t steps = std::clamp<uint32_t>(
-        uint32_t((uint64_t(row_tiles) * block_tiles + 63u) / 64u), 1u, kMaxSteps);
+        uint32_t((uint64_t(row_tiles) * block_tiles + kMinScoreGroups - 1u) / kMinScoreGroups),
+        1u, kMaxSteps);
     const uint32_t block_groups = block_tiles ? (block_tiles + steps - 1u) / steps : 1u;
 
     [enc setComputePipelineState:score_pso];

@@ -7,11 +7,12 @@
 //   - Score (optimized): 64-row (2 x M=128) shared-key tiled prefill reading direct
 //                        device `q` (8x less key DRAM traffic, 24 KiB TGEM), block
 //                        loop with uniform per-simdgroup page lookup, float4 ReLU-sum,
-//                        plus lean small/verify8/verify16 kernels.
+//                        plus union-aliased verify8 (16 KiB) / verify16 (24 KiB) kernels.
 //   - Select (baseline): 11-bit (2048-bin) multi-pass radix select + separate bitmap pass
-//   - Select (optimized): 12-bit (4096-bin) Pass 1 + fused Pass 2 (`simd_ballot` bitmap
-//                        emission + TGEM bin0 candidate gather <= 1920), finishing in
-//                        TGEM with 100% bit-exact tie-breaking fallback.
+//   - Select (optimized): 12-bit (4096-bin) Pass 1 + fused Pass 2 (`simd_ballot`
+//                        bitmap emission + TGEM bin0 candidate gather <= 1920),
+//                        finishing in TGEM via zero-loop 1-bin/thread 8-bit sub-passes
+//                        with 100% bit-exact tie-breaking fallback.
 //   - Block-list builder: compacts 8 rows' bitmaps per tile into `(block << 8) | row_mask`.
 
 #include "qsa_types.h"
@@ -47,12 +48,15 @@ struct QsaPrefillScoreTile {
   alignas(16) float products[kPrefillHalfRows * kHeads * kScoreBlocks];
 };
 
-// Staged-Q scratch: 20 KiB for 8 rows, 32 KiB for 16 rows.
+// Staged-Q scratch: 16 KiB for 8 rows (2 TG/core), 24 KiB for 16 rows.
+// `products` aliases `k` once the MPP dot product finishes reading `k`.
 template <uint Rows>
 struct QsaStagedScoreTile {
   alignas(16) bfloat q[Rows * kHeads * kDim];
-  alignas(16) bfloat k[kScoreBlocks * kDim];
-  alignas(16) float products[Rows * kHeads * kScoreBlocks];
+  union {
+    alignas(16) bfloat k[kScoreBlocks * kDim];
+    alignas(16) float products[Rows * kHeads * kScoreBlocks];
+  };
 };
 
 template <uint Rows>
@@ -94,7 +98,7 @@ inline void qsa_load_index_keys(threadgroup bfloat *tile_k,
   }
 }
 
-template <uint Rows, typename QTensor>
+template <uint Rows, bool Aliased, typename QTensor>
 inline void qsa_score_tile_matmul(QTensor qt,
                                   threadgroup bfloat *tile_k,
                                   threadgroup float *products) {
@@ -113,6 +117,8 @@ inline void qsa_score_tile_matmul(QTensor qt,
   matmul2d<desc, execution_simdgroups<kScoreThreads / 32u>> matmul;
   auto dots = matmul.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
   matmul.run(q0, k0, dots);
+  if constexpr (Aliased)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   dots.store(pt.template slice<N, M>(0, 0));
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
@@ -190,7 +196,7 @@ inline void qsa_score_verify_body(device bfloat *queries,
     for (uint s = step_begin; s < step_end; ++s) {
       const uint block0 = s * kScoreBlocks;
       qsa_load_index_keys(tile.k, index_pages, page_table, block0, complete, tid);
-      qsa_score_tile_matmul<TileRows>(qt, tile.k, tile.products);
+      qsa_score_tile_matmul<TileRows, true>(qt, tile.k, tile.products);
       qsa_store_scores_vec4<TileRows>(tile.products, scores, row0, active, p.score_stride,
                                       block0, complete, tid);
       if (s + 1u < step_end)
@@ -202,7 +208,7 @@ inline void qsa_score_verify_body(device bfloat *queries,
     for (uint s = step_begin; s < step_end; ++s) {
       const uint block0 = s * kScoreBlocks;
       qsa_load_index_keys(tile.k, index_pages, page_table, block0, complete, tid);
-      qsa_score_tile_matmul<TileRows>(qt, tile.k, tile.products);
+      qsa_score_tile_matmul<TileRows, true>(qt, tile.k, tile.products);
       qsa_store_scores_vec4<TileRows>(tile.products, scores, row0, active, p.score_stride,
                                       block0, complete, tid);
       if (s + 1u < step_end)
@@ -265,6 +271,33 @@ inline void qsa_radix_threshold(threadgroup QsaSelectScratch<SelectBits, MaxCand
       }
       above += run[j];
     }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Fast 256-thread threshold over <= 256 bins (1 bin/thread, zero loop).
+inline void qsa_fast_threshold(threadgroup atomic_uint *hist,
+                               threadgroup uint *simd_counts,
+                               threadgroup uint *out,
+                               uint bins,
+                               uint wanted,
+                               uint tid,
+                               uint lane,
+                               uint sg) {
+  const uint cnt = (tid < bins)
+                       ? atomic_load_explicit(&hist[bins - 1u - tid], memory_order_relaxed)
+                       : 0u;
+  const uint inclusive = simd_prefix_inclusive_sum(cnt);
+  if (lane == 31u)
+    simd_counts[sg] = inclusive;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint above = inclusive - cnt;
+  for (uint g = 0; g < sg; ++g)
+    above += simd_counts[g];
+  if (above < wanted && above + cnt >= wanted) {
+    out[0] = bins - 1u - tid;
+    out[1] = wanted - above;
+    out[2] = uint(cnt == wanted - above);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
@@ -360,7 +393,7 @@ kernel void qsa_indexer_score_naive(device bfloat *queries [[buffer(0)]],
   }
 
   auto qt = tensor(tile.q, dextents<int, 2>{kDim, kSmallRows * kHeads}, array<int, 2>{1, kDim});
-  qsa_score_tile_matmul<kSmallRows>(qt, tile.k, tile.products);
+  qsa_score_tile_matmul<kSmallRows, true>(qt, tile.k, tile.products);
 
   // Scalar ReLU-sum (1 score per thread for 8 x 32 = 256 scores).
   const uint r = tid / kScoreBlocks;
@@ -410,10 +443,10 @@ kernel void qsa_indexer_score_tiled64(device bfloat *queries [[buffer(0)]],
   for (uint s = step_begin; s < step_end; ++s) {
     const uint block0 = s * kScoreBlocks;
     qsa_load_index_keys(tile.k, index_pages, page_table, block0, complete, tid);
-    qsa_score_tile_matmul<kPrefillHalfRows>(qt0, tile.k, tile.products);
+    qsa_score_tile_matmul<kPrefillHalfRows, false>(qt0, tile.k, tile.products);
     qsa_store_scores_vec4<kPrefillHalfRows>(tile.products, scores, row0, kPrefillHalfRows,
                                             p.score_stride, block0, complete, tid);
-    qsa_score_tile_matmul<kPrefillHalfRows>(qt1, tile.k, tile.products);
+    qsa_score_tile_matmul<kPrefillHalfRows, false>(qt1, tile.k, tile.products);
     qsa_store_scores_vec4<kPrefillHalfRows>(tile.products, scores, row0 + kPrefillHalfRows,
                                             kPrefillHalfRows, p.score_stride, block0, complete, tid);
     if (s + 1u < step_end)
@@ -618,16 +651,17 @@ kernel void qsa_indexer_select_2pass(device const float *scores [[buffer(0)]],
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint count = atomic_load_explicit(&x.candidate_count, memory_order_relaxed);
-    // Use 8-bit (256-bin) sub-passes over the small TGEM candidate list: 16x fewer
-    // histogram clears and 1 bin/thread in threshold scan while resolving 20->28->31 bits.
+    // Use zero-loop 1-bin/thread 8-bit (256-bin) sub-passes over the small TGEM
+    // candidate list: 16x fewer histogram clears and zero threshold loop overhead.
     constexpr uint kSubBits = 8u;
+    static_assert((1u << kSubBits) <= kSelectThreads, "sub-pass bins fit 1 bin/thread");
     for (int high = 30 - int(kBits); high >= 0 && !all; high -= int(kSubBits)) {
       const uint width = min(kSubBits, uint(high) + 1u);
       const uint shift = uint(high) + 1u - width;
       const uint bins = 1u << width;
 
-      for (uint i = tid; i < bins; i += kSelectThreads)
-        atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
+      if (tid < bins)
+        atomic_store_explicit(&x.histogram[tid], 0u, memory_order_relaxed);
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
       for (uint i = tid; i < count; i += kSelectThreads) {
@@ -637,7 +671,7 @@ kernel void qsa_indexer_select_2pass(device const float *scores [[buffer(0)]],
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      qsa_radix_threshold<kBits, kMaxCand, kSubBits>(x, bins, wanted, tid, lane, sg);
+      qsa_fast_threshold(x.histogram, x.simd_counts, x.threshold, bins, wanted, tid, lane, sg);
       prefix |= x.threshold[0] << shift;
       prefix_mask |= (bins - 1u) << shift;
       wanted = x.threshold[1];

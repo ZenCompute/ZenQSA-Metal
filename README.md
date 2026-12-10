@@ -14,11 +14,11 @@ When you feed a full codebase, long paper, or **128K–256K** conversation into 
 
 **ZenQSA-Metal** fixes both halves of Qwen4's sparse attention pipeline natively on Apple Silicon:
 
-- **1.46×–1.66× faster long-context QSA layers** on Apple M5 Pro (**2×+ faster** context lookup), saving **115–250 ms per 2K chunk** at 256K context (`Qwen4-35B-A3B` & `Qwen3.8-Flash-Next`).
-- **1.13×–1.27× faster speculative verify** at 131K–256K context.
-- **Zero quality loss**: context block selection is **100% bit-for-bit identical** to stock Splash (`28/28` digests exact), and INT8-query sparse attention matches FP64 reference at **`0.999996+` cosine**.
-- **Zero extra unified memory**: **+0 B** workspace and **+0 B** threadgroup memory overhead — ideal for 24 GB / 32 GB / 48 GB Macs.
-- **M3 / M4 / M5 ready**: M5 (Apple10+) gets the full stack; M3/M4 (Apple9) immediately gets the bit-exact vectorized softmax and 2× tiled block indexer.
+- **1.43×–1.50× faster long-context QSA layers** on Apple M5 Pro vs latest Splash `main` (`9075511`), with **1.86×–2.03× faster** context lookup — saving **106–203 ms per 2K chunk** at 258K context (`Qwen4-35B-A3B` & `Qwen3.8-Flash-Next`).
+- **1.08×–1.18× faster speculative verify** at 131K–258K context (`L=1/4, R=8/16`).
+- **Zero quality loss**: context block selection is **100% bit-for-bit identical** to stock Splash (`list_entries` & digests exact under Metal Shader Validation), and INT8-query sparse attention matches FP64 reference at **`0.999996+` cosine**.
+- **Zero extra unified memory**: **+0 B** workspace and **+0 B** threadgroup memory overhead (with union-aliased `16 KiB` / `24 KiB` verify score tiles) — ideal for 24 GB / 32 GB / 48 GB Macs.
+- **Cross-architecture verified (M3 Ultra + M5 Pro)**: M5 (Apple10+) runs the full stack; independent Apple9 testing on an **80-core M3 Ultra (512 GB)** confirmed bit-exact digests under Metal Shader Validation and **1.4%–6.3%** faster full layers (**7%–12%** faster 128K–252K indexer) with zero regressions.
 
 ---
 
@@ -26,42 +26,50 @@ When you feed a full codebase, long paper, or **128K–256K** conversation into 
 
 Qwen4's sparse attention layers run two stages: an **$O(N)$ Block Indexer** (finding the top-512 relevant 4-token blocks across history) followed by **$O(1)$ Sparse Attention** over those selected blocks.
 
-1. **INT8-Query Sparse Attention (`q8q`) + Vectorized Softmax** — Quantizes queries to INT8 on the fly directly inside the existing partial buffer (**+0 B extra memory**), unlocking Apple M5's native INT8×INT8 matrix throughput (**1.81×** raw QK speedup) alongside bit-exact `float4`/`bfloat4` softmax vectorization.
-2. **2× Faster Tiled Block Indexer + 2-Pass Top-K Select (100% Bit-Exact)** — Tiles 64 query rows across each shared 32-block key tile (**8× less key memory traffic**), keeps score batches inside cache (`<= 32 MiB`), and collapses 4-pass DRAM top-512 selection into a fused **2-pass** `simd_ballot` radix select.
+1. **INT8-Query Sparse Attention (`q8q`) + 4-Barrier Overlap & Vectorized Softmax** — Quantizes queries to INT8 on the fly directly inside the existing partial buffer (**+0 B extra memory**), folding the one-time `mem_device` fence into the single pre-loop barrier alongside 4-barrier overlapped metadata loading to unlock Apple M5's native INT8×INT8 matrix throughput (**1.81×** raw QK speedup) and bit-exact `float4`/`bfloat4` softmax vectorization.
+2. **~2× Faster Tiled Block Indexer + 2-Pass Top-K Select (100% Bit-Exact)** — Tiles 64 query rows across each shared 32-block key tile (**8× less key memory traffic**), keeps `verify8`/`verify16` tiles compact via union-aliased TGEM (`16 KiB` / `24 KiB`) with `kMinScoreGroups = 256` to saturate up to 80-core Ultra GPUs at 32K, bounds score batches inside cache (`<= 32 MiB`), and collapses 4-pass DRAM top-512 selection into a fused **2-pass** `simd_ballot` radix select with zero-loop 1-bin/thread TGEM refinement.
 
-> For full kernel internals, Apple M5 hardware findings (including honest negative results on MXFP4/NVFP4 prefill and HyperConnection vectorization), and the complete 24-row ABBA sweep, see [**`docs/ARCHITECTURE.md`**](docs/ARCHITECTURE.md).
+> For full kernel internals, Apple M5 hardware findings (including honest negative results on MXFP4/NVFP4 prefill and HyperConnection vectorization), complete M5 Pro ABBA tables, and the independent M3 Ultra breakdown, see [**`docs/ARCHITECTURE.md`**](docs/ARCHITECTURE.md).
 
 ---
 
-## Baseline Comparisons (Apple M5 Pro, 48 GB, Metal 4)
+## Baseline Comparisons
 
-### 1. End-to-End QSA Layer Inside Splash (`--qsa indexer`, Official ABBA)
+### 1. End-to-End QSA Layer Inside Splash (Apple M5 Pro, `--qsa indexer`, Official ABBA)
 
-Full QSA layer (`project + pool + score + select + block_lists + sparse_attention + reduce`), Stock `incoai/splash` (`main`) vs **ZenQSA-Metal**:
+Full QSA layer (`project + pool + score + select + block_lists + sparse_attention + reduce`), latest Stock `incoai/splash` (`main` at `9075511`, already including 4-barrier overlap & 16 KiB aliased score tiles) vs **ZenQSA-Metal**:
 
 | Model | Workload | Stock Splash | **ZenQSA-Metal** | **Speedup** | Breakdown (`Indexer` / `Sparse Attn`) |
 |---|---|---:|---:|---:|---|
-| **`Qwen3.8-Flash-Next`** *(24Q/2KV, 12 QSA L)* | Prefill `8K, R=2048` | 20.38 ms | **14.24 ms** | **1.43×** | `1.37×` / `1.44×` |
-| | Prefill `32K, R=2048` | 28.58 ms | **19.75 ms** | **1.45×** | `1.76×` / `1.44×` |
-| | Prefill `131K, R=2048` | 42.27 ms | **25.43 ms** | **1.66×** | **`2.13×`** / **`1.52×`** *(−202 ms / 12L)* |
-| | Prefill `258K, R=2048` | 55.39 ms | **34.59 ms** | **1.60×** | **`2.06×`** / **`1.48×`** *(−250 ms / 12L)* |
-| | Verify `131K, L=4, R=16` | 1.51 ms | **1.22 ms** | **1.24×** | `1.32×` / `1.23×` |
-| **`Qwen4-35B-A3B`** *(16Q/2KV, 10 QSA L)* | Prefill `32K, R=512` | 3.81 ms | **3.12 ms** | **1.22×** | `1.75×` / `1.18×` |
-| | Prefill `131K, R=2048` | 23.99 ms | **16.45 ms** | **1.46×** | **`2.16×`** / `1.19×` *(−75 ms / 10L)* |
-| | Prefill `258K, R=2048` | 34.18 ms | **22.64 ms** | **1.51×** | **`2.02×`** / **`1.27×`** *(−115 ms / 10L)* |
-| | Verify `258K, L=4, R=16` | 1.31 ms | **1.03 ms** | **1.27×** | `1.49×` / `1.06×` |
+| **`Qwen3.8-Flash-Next`** *(24Q/2KV, 12 QSA L)* | Prefill `8K, R=2048` | 19.65 ms | **14.16 ms** | **1.39×** | `1.33×` / `1.40×` |
+| | Prefill `32K, R=2048` | 26.98 ms | **18.23 ms** | **1.48×** | **`1.95×`** / **`1.51×`** |
+| | Prefill `131K, R=2048` | 37.71 ms | **26.29 ms** | **1.43×** | **`1.96×`** / **`1.39×`** *(−137 ms / 12L)* |
+| | Prefill `258K, R=2048` | 50.84 ms | **33.92 ms** | **1.50×** | **`1.89×`** / **`1.36×`** *(−203 ms / 12L)* |
+| | Verify `258K, L=1, R=8` | 0.344 ms | **0.311 ms** | **1.11×** | `1.06×` / `1.14×` |
+| **`Qwen4-35B-A3B`** *(16Q/2KV, 10 QSA L)* | Prefill `32K, R=2048` | 13.50 ms | **10.54 ms** | **1.28×** | `1.81×` / `1.20×` |
+| | Prefill `131K, R=2048` | 22.45 ms | **15.66 ms** | **1.43×** | **`2.03×`** / `1.22×` *(−68 ms / 10L)* |
+| | Prefill `258K, R=2048` | 32.47 ms | **21.91 ms** | **1.48×** | **`1.86×`** / `1.21×` *(−106 ms / 10L)* |
+| | Verify `258K, L=4, R=16` | 1.283 ms | **1.088 ms** | **1.18×** | `1.30×` *(L=4 R=8 idx)* / `1.03×` |
 
-### 2. Standalone Metal 4 Kernels (`make bench`, Zero Splash Dependency)
+### 2. Independent Apple9 Verification (80-Core Apple M3 Ultra, 512 GB)
+
+Independently cross-tested on [incoai/splash#1088](https://github.com/incoai/splash/pull/1088#issuecomment-7548770358) by Splash contributor `@CarloArpini` under **Metal Shader Validation** (on Apple9, `q8q` is off so all gains come purely from vectorized softmax + the bit-exact tiled/2-pass Block Indexer):
+
+- **Correctness**: All engine tests (`qwen4-kernels`, `bitwise`, `q8-flash-attention`, `paged-attention-plan`, `kernel-selection`) PASS under Shader Validation; **100% bit-exact** `attention-sweep` output digests across all 18 cases.
+- **Full QSA Layer (`Qwen3.8-Flash-Next`)**: **−1.4% to −6.3%** faster across every prefill and verify shape (zero regressions); `252K, R=2048` drops from **`30.50 → 28.57 ms` (−6.3%, indexer −12%)**; standalone sparse attention drops **`18.08 → 17.51 ms` (−3.1%)**.
+
+### 3. Standalone Metal 4 Kernels (`make bench`, Apple M5 Pro, Zero Splash Dependency)
 
 Reproducible directly on any M3/M4/M5 Mac without downloading model weights:
 
 | Component & Shape | Baseline | **ZenQSA-Metal** | **Speedup** | Parity |
 |---|---:|---:|---:|---|
-| Block Indexer `32K, R=512` | 0.61 ms | **0.34 ms** | **1.80×** | **100% Bit-Exact** |
-| Block Indexer `131K, R=512` | 3.15 ms | **1.49 ms** | **2.11×** | **100% Bit-Exact** |
-| Block Indexer `256K, R=2048` | 24.82 ms | **15.27 ms** | **1.63×** | **100% Bit-Exact** |
-| Full Standalone Layer (`Qwen4-35B`, `131K, R=2048`) | 31.85 ms | **20.59 ms** | **1.55×** | `0.999996` cos |
-| Full Standalone Layer (`FlashNext`, `256K, R=2048`) | 60.19 ms | **43.59 ms** | **1.38×** | `0.999996` cos |
+| Block Indexer `32K, R=512` | 0.58 ms | **0.34 ms** | **1.71×** | **100% Bit-Exact** |
+| Block Indexer `131K, R=2048` | 10.75 ms | **6.00 ms** | **1.79×** | **100% Bit-Exact** |
+| Block Indexer `256K, R=2048` | 23.43 ms | **15.05 ms** | **1.56×** | **100% Bit-Exact** |
+| Block Indexer Verify `131K, R=16` | 0.122 ms | **0.084 ms** | **1.46×** | **100% Bit-Exact** |
+| Full Standalone Layer (`Qwen4-35B`, `131K, R=2048`) | 27.17 ms | **18.63 ms** | **1.46×** | `0.999996` cos |
+| Full Standalone Layer (`FlashNext`, `131K, R=2048`) | 38.46 ms | **27.96 ms** | **1.38×** | `0.999996` cos |
 
 ---
 

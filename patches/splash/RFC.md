@@ -2,8 +2,9 @@
 
 ## Context
 
-- **Splash version:** `main` at `fff7d4e` (post `1.7.6`)
-- **Hardware / OS:** Apple M5 Pro (20-core GPU, 48 GB unified memory), macOS 27.2 (26B118), Metal 4
+- **Upstream PR:** [incoai/splash#1088](https://github.com/incoai/splash/pull/1088) (`qwen4-qsa-opt` @ `979e907`)
+- **Splash version:** `main` at `9075511` (post `#1041`, `#992`, `#1044`, `#1098`)
+- **Hardware / OS:** Apple M5 Pro (20-core GPU, 48 GB unified memory, macOS 27.2, Metal 4) + independent Apple9 validation on 80-core Apple M3 Ultra (512 GB, macOS 26.5.1)
 - **Target models:** Qwen4 QSA models — `Qwen4-35B-A3B` (`_kv2_g8_vt`, 16Q/2KV, 10 QSA layers) and `Qwen3.8-Flash-Next` (`_kv2_g12_vt`, 24Q/2KV, 12 QSA layers)
 
 Profiling full QSA layers (`attention-sweep --shapes fn --qsa indexer`) from 8K to 256K on Apple M5 Pro shows two complementary bottlenecks across the QSA pipeline:
@@ -17,70 +18,78 @@ Profiling full QSA layers (`attention-sweep --shapes fn --qsa indexer`) from 8K 
 
 The prototype is split into two self-contained commits that can be reviewed/merged either together or as stacked PRs:
 
-### Part 1 — INT8-Query (`q8q`) Sparse Attention + Vectorized Softmax
+### Part 1 — INT8-Query (`q8q`) Sparse Attention + Vectorized Softmax (`c85fa0f`)
 - **`runtime/metal/kernels/common/sparse_attention_tile.h`**:
-  - Vectorize `splash_sparse_softmax_lane` to `vec<Score, 4>` / `float4` / `bfloat4` (bit-for-bit identical output on existing `q8` kernels; also speeds up Apple9 M3/M4 by 4–12%).
-  - Add `bool Int8Queries = false` to `splash_sparse_attention_tile`: quantize queries into the split's `partials` slot via `splash_attention_query_codes`, keep per-pass `score_scale` in registers (**+0 B** threadgroup memory: `28144 B` for `_kv2_g12_vt`, `21616 B` for `_kv2_g8_vt`), fold the one-time `mem_device` fence into step 0's existing pre-QK barrier, and run `int8_t × int8_t -> int` `matmul2d`.
-- **`runtime/metal/kernels/shared/sparse_attention.metal`**: Compile `attention_q8q_sparse[_located]_kv2_g{12,8}_vt`.
-- **`runtime/ops/PagedAttention.cpp`**: Remove the `!sparse` special case so sparse attention shares `calibration.int8QueriesFromPages` (8 pages/split on Apple10/11, `kNever` on Apple9), wiring `locatedSplitPipeline_` identically.
+  - Vectorize `splash_sparse_softmax_lane` to `vec<Score, 4>` / `float4` / `bfloat4` (bit-for-bit identical output on existing `q8` kernels; also speeds up Apple9 M3/M4 by 3–6%).
+  - Add `bool Int8Queries = false` to `splash_sparse_attention_tile`: quantize queries into the split's `partials` slot via `splash_attention_query_codes`, keep per-pass `score_scale` in registers (**+0 B** threadgroup memory: `28144 B` for `_kv2_g12_vt`, `21616 B` for `_kv2_g8_vt`), fold the one-time `mem_device` fence into `#1041`'s single pre-loop `load_step_meta(begin)` barrier (zero per-step branch), and run `int8_t × int8_t -> int` `matmul2d`.
+- **`runtime/metal/kernels/shared/sparse_attention.metal`**: Compile `attention_q8q_sparse[_located]_kv2_g{12,8}_vt` while cleanly preserving `SplashKvNvfp4` (`#1098`).
+- **`runtime/ops/PagedAttention.cpp`**: Remove the `!sparse` special case so sparse INT8 attention shares `calibration.int8QueriesFromPages` (8 pages/split on Apple10/11, `kNever` on Apple9), wiring `locatedSplitPipeline_` identically.
 
-### Part 2 — Tiled 64-Row QSA Block Indexer + 2-Pass 12-Bit Ballot Select (**100% Bit-Exact**)
+### Part 2 — Tiled 64-Row QSA Block Indexer + 2-Pass 12-Bit Ballot Select (`979e907`, **100% Bit-Exact**)
 - **`runtime/metal/kernels/shared/block_indexer.metal`**, **`runtime/ops/BlockIndexer.cpp`**, **`runtime/metal/abi/BlockIndexer.h`**:
-  - **64-row key reuse + block loop (`block_indexer_score`)**: Each threadgroup reads `q` directly from device memory across two 32-row (`M = 128`) `matmul2d` passes sharing each staged 32-block key tile (**8× less key DRAM bandwidth**, 24 KiB TGEM), looping over up to 8 consecutive 32-block steps per threadgroup with uniform per-simdgroup page lookup (zero extra barrier) and `float4` ReLU-sum score stores. Odd non-64-multiple tail batches run a dedicated lean 8-row `block_indexer_score_small`.
-  - **Separate lean verify kernels (`block_indexer_score_tree` / `block_indexer_score_tree16`)**: Avoid compiling two `matmul2d` geometries into one verify kernel; full 8-row and 16-row lanes read `q` directly from device memory across multi-step block loops.
-  - **Cache-bounded batching + 2-pass 12-bit fused-ballot `block_indexer_select`**: Keep each `score -> select` batch within 32 MiB (`8M` floats) and upgrade `indexer_select_row` to a 12-bit (4096-bin) Pass 1 + fused Pass 2 that emits strictly-above bitmap words via `simd_ballot` while gathering `bin0`'s `(score, block)` pairs into TGEM (`<= 1920` candidates), finishing remaining radix passes and bit marks in TGEM without Pass 3/4 DRAM reads (exact fallback preserved for ties and overflow).
-  - **100% bit-for-bit identical** output digests across all 28 tested prefill & verify shapes (8K–256K), benefiting both Apple9 (M3/M4) and Apple10/11 (M5/M6).
+  - **64-row key reuse + block loop (`block_indexer_score`)**: Each threadgroup reads `q` directly from device memory across two 32-row (`M = 128`) `matmul2d` passes sharing each staged 32-block key tile (**8× less key DRAM bandwidth**, 24 KiB TGEM), looping over up to 8 consecutive 32-block steps per threadgroup with uniform per-simdgroup page lookup (zero extra barrier) and `float4` ReLU-sum score stores. Odd non-64-multiple tail batches run a dedicated union-aliased 8-row `block_indexer_score_small` (`16 KiB` TGEM).
+  - **Separate union-aliased verify kernels (`block_indexer_score_tree` at 16 KiB / `block_indexer_score_tree16` at 24 KiB)**: Adopts `#992`'s union aliasing so `score_tree` stays at 16 KiB (2 TGs/core) and `score_tree16` shrinks from 32 KiB to 24 KiB; full 8-row and 16-row lanes read `q` directly from device memory across multi-step block loops.
+  - **80-core occupancy at 32K (`kMinScoreGroups = 256`)**: Keeps up to 80-core Ultra GPUs fully saturated at 32K history while retaining 8-step block loops at 128K–258K.
+  - **Cache-bounded batching + 2-pass 12-bit fused-ballot `block_indexer_select`**: Keep each `score -> select` batch within 32 MiB (`8M` floats) and upgrade `indexer_select_row` to a 12-bit (4096-bin) Pass 1 + fused Pass 2 that emits strictly-above bitmap words via `simd_ballot` while gathering `bin0`'s `(score, block)` pairs into TGEM (`<= 1920` candidates), finishing remaining radix passes via zero-loop 1-bin/thread `indexer_fast_threshold` (10-bit on 1024 threads, 8-bit on 256 threads) without Pass 3/4 DRAM reads (exact fallback preserved for ties/overflow, and `#1044` sharded decode select preserved).
+  - **100% bit-for-bit identical** output digests across all prefill and verify shapes (8K–258K), benefiting both Apple9 (M3/M4) and Apple10/11 (M5/M6).
 
-Total diff: 6 runtime files + 4 test/golden files (`+523 / -251`); `runtime/engine` production line count is unchanged (`35321 / 35321`).
+Total diff: 7 runtime files + 4 test/golden files (`+530 / -254`); `runtime/engine` production line count is unchanged (`35611 / 35611`).
 
-## M5 Pro Official ABBA Measurements (`--qsa indexer`, End-to-End QSA Layer)
+## M5 Pro Official ABBA Measurements (`979e907` vs `main` `9075511`, `--qsa indexer`)
 
-Measured on Apple M5 Pro (20-core GPU, 48 GB) via `dev/benchmarks/abba.py` (R1/R2/R3/R4) comparing stock `main` (`fff7d4e`, `baseline.metallib`) vs Parts 1+2 combined (`splash.metallib`). Every case runs the full QSA pipeline (`project + pool + score + select + block_lists + sparse_attention + sparse_reduce`).
+Measured on Apple M5 Pro (20-core GPU, 48 GB) comparing latest `main` (`9075511`, `baseline-9075511.metallib`) vs Parts 1+2 combined (`splash.metallib`). Every case runs the full QSA pipeline (`project + pool + score + select + block_lists + sparse_attention + sparse_reduce`).
 
 ### `Qwen3.8-Flash-Next` (24Q/2KV, 12 QSA layers)
 
-| Phase & Case (`--qsa indexer`) | Stock (ms) | New (ms) | **Total Layer** | Indexer | Score | Select | Sparse Attn | ABBA Noise / Verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| prefill `h=8192 R=64` | 0.765 | 0.573 | **1.335x** | 1.11x | 1.38x | 1.00x | 1.38x | 0.55% **pass** |
-| prefill `h=32768 R=64` | 1.016 | 0.743 | **1.367x** | 1.44x | 1.83x | 1.14x | 1.40x | 1.17% **pass** |
-| prefill `h=32768 R=2048` | 28.575 | 19.745 | **1.447x** | 1.76x | 2.40x | 1.01x | 1.44x | 15.02% |
-| prefill `h=131072 R=512` | 10.780 | 6.937 | **1.554x** | 2.04x | 2.51x | 1.25x | 1.45x | 6.96% |
-| prefill `h=131072 R=2048` | 42.274 | 25.434 | **1.662x** | 2.13x | 2.64x | 1.27x | 1.52x | 11.73% (*-202 ms/chunk across 12L*) |
-| prefill `h=258048 R=512` | 14.145 | 8.725 | **1.621x** | 2.02x | 2.66x | 1.06x | 1.44x | 7.88% |
-| prefill `h=258048 R=2048` | 55.386 | 34.594 | **1.601x** | 2.06x | 2.73x | 1.08x | 1.48x | 15.22% (*-250 ms/chunk across 12L*) |
-| verify `h=32768 L=1 R=16` | 0.309 | 0.253 | **1.223x** | 1.03x | 1.00x | 1.06x | 1.28x | 0.31% **pass** |
-| verify `h=131072 L=1 R=16` | 0.439 | 0.351 | **1.250x** | 1.14x | 1.16x | 1.16x | 1.27x | 0.18% **pass** |
-| verify `h=131072 L=4 R=8` | 0.914 | 0.806 | **1.134x** | 1.03x | 1.01x | 1.13x | 1.08x | 0.85% **pass** |
-| verify `h=131072 L=4 R=16` | 1.506 | 1.218 | **1.236x** | 1.32x | 1.39x | 1.22x | 1.23x | 1.05% **pass** |
-| verify `h=258048 L=1 R=16` | 0.543 | 0.445 | **1.219x** | 1.23x | 1.27x | 1.23x | 1.19x | 0.28% **pass** |
+| Phase & Case (`--qsa indexer`) | Stock `9075511` (ms) | New (ms) | **Total Layer** | Indexer | Sparse Attn | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| prefill `h=8192 R=2048` | 19.653 | 14.160 | **1.39x** | 1.33x | 1.40x | `list_entries` exact |
+| prefill `h=32768 R=64` | 1.005 | 0.727 | **1.38x** | 1.46x | 1.30x | `list_entries` exact |
+| prefill `h=32768 R=512` | 7.750 | 5.198 | **1.49x** | 1.74x | 1.41x | `list_entries` exact |
+| prefill `h=32768 R=2048` | 26.983 | 18.228 | **1.48x** | 1.95x | 1.51x | *-105 ms/chunk across 12L* |
+| prefill `h=131072 R=64` | 1.369 | 0.980 | **1.40x** | 1.75x | 1.33x | `list_entries` exact |
+| prefill `h=131072 R=512` | 10.541 | 7.718 | **1.37x** | 1.94x | 1.39x | `list_entries` exact |
+| prefill `h=131072 R=2048` | 37.707 | 26.287 | **1.43x** | 1.96x | 1.39x | *-137 ms/chunk across 12L* |
+| prefill `h=258048 R=64` | 2.170 | 1.270 | **1.71x** | 2.09x | 1.55x | `list_entries` exact |
+| prefill `h=258048 R=512` | 13.129 | 9.231 | **1.42x** | 1.84x | 1.43x | `list_entries` exact |
+| prefill `h=258048 R=2048` | 50.844 | 33.921 | **1.50x** | 1.89x | 1.36x | *-203 ms/chunk across 12L* |
+| verify `h=32768 L=1 R=8` | 0.189 | 0.176 | **1.08x** | 1.01x | 1.08x | `list_entries` exact |
+| verify `h=131072 L=1 R=8` | 0.261 | 0.234 | **1.12x** | 1.06x | 1.13x | `list_entries` exact |
+| verify `h=258048 L=1 R=8` | 0.344 | 0.311 | **1.11x** | 1.06x | 1.14x | `list_entries` exact |
+| verify `h=258048 L=4 R=8` | 1.047 | 0.992 | **1.05x** | 1.25x | 1.05x | `list_entries` exact |
 
 ### `Qwen4-35B-A3B` (16Q/2KV, 10 QSA layers)
 
-| Phase & Case (`--qsa indexer`) | Stock (ms) | New (ms) | **Total Layer** | Indexer | Score | Select | Sparse Attn | ABBA Noise / Verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| prefill `h=32768 R=64` | 0.610 | 0.521 | **1.171x** | 1.44x | 1.84x | 1.13x | 1.13x | 0.08% **pass** |
-| prefill `h=32768 R=512` | 3.812 | 3.120 | **1.222x** | 1.75x | 2.30x | 1.11x | 1.18x | 1.11% **pass** |
-| prefill `h=131072 R=512` | 6.365 | 4.546 | **1.400x** | 2.04x | 2.51x | 1.25x | 1.16x | 4.49% **pass** |
-| prefill `h=131072 R=2048` | 23.990 | 16.452 | **1.458x** | 2.16x | 2.66x | 1.30x | 1.19x | 6.25% (*-75 ms/chunk across 10L*) |
-| prefill `h=258048 R=64` | 1.341 | 0.967 | **1.387x** | 1.90x | 2.30x | 1.32x | 1.14x | 0.78% **pass** |
-| prefill `h=258048 R=512` | 8.952 | 6.034 | **1.484x** | 1.95x | 2.54x | 1.07x | 1.17x | 2.53% **pass** |
-| prefill `h=258048 R=2048` | 34.178 | 22.638 | **1.510x** | 2.02x | 2.66x | 1.07x | 1.27x | 5.98% (*-115 ms/chunk across 10L*) |
-| verify `h=32768 L=1 R=8` | 0.127 | 0.116 | **1.096x** | 1.03x | 1.06x | 1.03x | 1.04x | 1.54% **pass** |
-| verify `h=32768 L=4 R=16` | 0.620 | 0.574 | **1.080x** | 1.15x | 1.14x | 1.23x | 1.07x | 2.28% **pass** |
-| verify `h=258048 L=1 R=8` | 0.267 | 0.247 | **1.082x** | 1.05x | 0.98x | 1.28x | 1.07x | 1.73% **pass** |
-| verify `h=258048 L=4 R=8` | 0.767 | 0.693 | **1.105x** | 1.28x | 1.32x | 1.24x | 0.99x | 2.22% **pass** |
-| verify `h=258048 L=4 R=16` | 1.307 | 1.033 | **1.266x** | 1.49x | 1.60x | 1.28x | 1.06x | 1.27% **pass** |
+| Phase & Case (`--qsa indexer`) | Stock `9075511` (ms) | New (ms) | **Total Layer** | Indexer | Sparse Attn | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| prefill `h=8192 R=2048` | 9.829 | 8.448 | **1.16x** | 1.45x | 1.14x | `list_entries` exact |
+| prefill `h=32768 R=512` | 4.411 | 3.566 | **1.24x** | 1.51x | 1.08x | `list_entries` exact |
+| prefill `h=32768 R=2048` | 13.500 | 10.535 | **1.28x** | 1.81x | 1.20x | *-30 ms/chunk across 10L* |
+| prefill `h=131072 R=512` | 6.108 | 4.390 | **1.39x** | 1.86x | 1.12x | `list_entries` exact |
+| prefill `h=131072 R=2048` | 22.448 | 15.658 | **1.43x** | 2.03x | 1.22x | *-68 ms/chunk across 10L* |
+| prefill `h=258048 R=64` | 1.291 | 0.941 | **1.37x** | 1.83x | 1.14x | `list_entries` exact |
+| prefill `h=258048 R=512` | 8.800 | 5.873 | **1.50x** | 1.87x | 1.18x | `list_entries` exact |
+| prefill `h=258048 R=2048` | 32.465 | 21.906 | **1.48x** | 1.86x | 1.21x | *-106 ms/chunk across 10L* |
+| verify `h=131072 L=4 R=16` | 0.915 | 0.798 | **1.15x** | — | — | `list_entries` exact |
+| verify `h=258048 L=1 R=8` | 0.266 | 0.245 | **1.08x** | 1.09x | 1.05x | `list_entries` exact |
+| verify `h=258048 L=4 R=8` | 0.753 | 0.675 | **1.12x** | 1.30x | 1.03x | `list_entries` exact |
+| verify `h=258048 L=4 R=16` | 1.283 | 1.088 | **1.18x** | — | — | `list_entries` exact |
 
-*(In-process 3-way interleaved attribution for Part 1 alone also confirmed zero regressions across all 36 `overlapping` cases: softmax vectorization alone is bit-for-bit identical and gives 1.04x–1.13x, with `q8q` adding 1.22x–1.35x on Flash-Next prefill and 1.07x–1.15x on Qwen4-35B prefill.)*
+## Independent Apple9 Cross-Check (80-Core M3 Ultra, 512 GB)
+
+Independently tested on PR `#1088` by `@CarloArpini` under Metal Shader Validation (`b70b8a19` vs `fff7d4e0`, Apple9 where `q8q` is off):
+- Every correctness test and `attention-sweep` digest matched bit-for-bit.
+- Whole QSA layer **−1.4% to −6.3%** faster across all 18 prefill & verify cases (zero regressions); 128K–252K prefill indexer **−7% to −12%**; `--qsa overlapping` sparse attention **−3.1%** (`18.08 → 17.51 ms`).
+- Small 32K indexer overhead (`+1% to +9%` on 80 cores) directly motivated `kMinScoreGroups = 256`, union-aliased 16 KiB/24 KiB tiles, and zero-loop 1-bin/thread `indexer_fast_threshold` in `979e907`.
 
 ## Verification Completed
 
-- `make architecture-check`: **PASS** (`runtime/engine: 35321 production lines, budget 35321`)
-- `qwen4-kernels` (FP64 CPU oracle for all QSA indexer prefill/verify/ragged-tree/tie-break/1M-YaRN tests): **PASS** (28/28 `attention-sweep --qsa indexer` digests bit-for-bit identical before/after Part 2)
-- `q8-flash-attention` (extended with `int8Queries = true` for `_kv2_g12_vt` and `_kv2_g8_vt`): **PASS** (`q8_cosine = 0.99980–0.999998`, QSA masks, ragged trees, 32K history, growing maxima, NaN/Inf)
-- `paged-attention-plan` (extended with sparse `q8q` thresholds + `checkLocations` at `history = 8192`): **PASS** (including bit-for-bit `q8q_sparse_located == q8q_sparse`)
-- `kernel-selection --library build/splash.metallib dev/tests/engine/kernel_selection_golden.txt`: **PASS** (all 1,422 pipelines across 6,219,496 plans of 15 devices verified; only the 42 Apple10/11 sparse attention groups updated)
-- `execution-plans`, `model-execution-plans`, `attention_sweep_cli.sh`: **PASS**
+- `make check-source`: **PASS** (`runtime/engine: 35611 production lines, budget 35611`)
+- `MTL_SHADER_VALIDATION=1 ./build/engine-tests/qwen4-kernels` & `./build/engine-tests/qwen4-kernels build/splash.metallib bitwise` (incl. sharded decode rank tests): **PASS**
+- `./build/engine-tests/q8-flash-attention` (incl. `int8Queries = true` for `_kv2_g12_vt` and `_kv2_g8_vt`): **PASS**
+- `./build/engine-tests/paged-attention-plan` (incl. INT8, BF16, NVFP4, sparse `q8q` thresholds & `checkLocations` at `history = 8192`): **PASS** (bitwise `q8q_sparse_located == q8q_sparse`)
+- `./build/engine-tests/kernel-selection --library build/splash.metallib dev/tests/engine/kernel_selection_golden.txt`: **PASS** (1,482 pipelines across 6,219,526 plans of 15 devices; 5,550/5,550 golden groups, only the 42 Apple10/11 sparse INT8 groups updated)
+- `./build/engine-tests/execution-plans`, `./build/engine-tests/model-execution-plans`, `bash dev/tests/attention_sweep_cli.sh`: **PASS**
 
 ## Questions Before Opening PR(s)
 
