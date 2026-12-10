@@ -1,4 +1,4 @@
-From 979e9078fd26d56206861a19fda2951e0f930911 Mon Sep 17 00:00:00 2001
+From 1d0a4fd340a31b065a7645c7a5fddd4af7792cc7 Mon Sep 17 00:00:00 2001
 From: Yingwei Song <56505931+wrencanfly@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 15:46:46 -0800
 Subject: [PATCH 2/2] Accelerate Qwen4 QSA block indexer with 64-row tiled
@@ -6,9 +6,9 @@ Subject: [PATCH 2/2] Accelerate Qwen4 QSA block indexer with 64-row tiled
 
 ---
  runtime/metal/abi/BlockIndexer.h              |   9 +-
- .../metal/kernels/shared/block_indexer.metal  | 452 ++++++++++++------
+ .../metal/kernels/shared/block_indexer.metal  | 461 ++++++++++++------
  runtime/ops/BlockIndexer.cpp                  |  45 +-
- 3 files changed, 353 insertions(+), 153 deletions(-)
+ 3 files changed, 359 insertions(+), 156 deletions(-)
 
 diff --git a/runtime/metal/abi/BlockIndexer.h b/runtime/metal/abi/BlockIndexer.h
 index 9e3e68b..6e8a771 100644
@@ -33,7 +33,7 @@ index 9e3e68b..6e8a771 100644
  // The select kernel's threads, a threadgroup per row, and its sharded long-
  // context scratch layout per row: up to BLOCK_INDEXER_SELECT_MAX_SHARDS
 diff --git a/runtime/metal/kernels/shared/block_indexer.metal b/runtime/metal/kernels/shared/block_indexer.metal
-index cc19ab3..b9d7ea0 100644
+index cc19ab3..c6e4885 100644
 --- a/runtime/metal/kernels/shared/block_indexer.metal
 +++ b/runtime/metal/kernels/shared/block_indexer.metal
 @@ -327,45 +327,81 @@ kernel void block_indexer_commit(device const bfloat *keys [[buffer(0)]],
@@ -442,7 +442,7 @@ index cc19ab3..b9d7ea0 100644
  // A row's bitmap of attended blocks, a threadgroup per row. A row with at
  // most top_blocks complete blocks attends causally to all of them; past
  // that, to the top_blocks highest-scoring complete blocks (ties broken
-@@ -510,14 +643,15 @@ kernel void block_indexer_score_tree(device const bfloat *queries [[buffer(0)]],
+@@ -510,22 +643,25 @@ kernel void block_indexer_score_tree(device const bfloat *queries [[buffer(0)]],
  // writes the words the tiles that hold it list from (attention_block_lists:
  // up to their last row's tail, at most BLOCK_INDEXER_TILE_SLACK blocks past
  // its own).
@@ -460,8 +460,37 @@ index cc19ab3..b9d7ea0 100644
 +  uint candidate_blocks[kCandidates];
    atomic_uint candidate_count;
    uint simd_counts[kSelectThreads / 32];
-   uint threshold[3];
-@@ -580,6 +714,7 @@ template <uint Threads>
+-  uint threshold[3];
++  uint threshold[4];
+ };
+ 
+ // A pass's threshold over its histogram of `bins` bins: the bin of the
+ // `wanted`-th highest value and how many of it are wanted, in threshold[0]
+-// and [1], and in threshold[2] whether that is all of it.
++// and [1], in threshold[2] whether that is all of it, and in threshold[3]
++// the bin's total count (published before the barrier so callers never race
++// against the next pass clearing `histogram`).
+ template <uint Threads>
+ inline void indexer_threshold(threadgroup IndexerSelectScratch &x, uint bins, uint wanted, uint tid, uint lane,
+                               uint sg) {
+@@ -550,6 +686,7 @@ inline void indexer_threshold(threadgroup IndexerSelectScratch &x, uint bins, ui
+         x.threshold[0] = bins - 1 - (tid * kRun + j);
+         x.threshold[1] = wanted - above;
+         x.threshold[2] = run[j] == wanted - above;
++        x.threshold[3] = run[j];
+         break;
+       }
+       above += run[j];
+@@ -557,7 +694,7 @@ inline void indexer_threshold(threadgroup IndexerSelectScratch &x, uint bins, ui
+   threadgroup_barrier(mem_flags::mem_threadgroup);
+ }
+ 
+-// Fast 256-thread threshold over <=256 bins (1 bin per thread, zero loop).
++// Fast threshold over <=Threads bins (1 bin per thread, zero loop).
+ inline void indexer_fast_threshold(threadgroup atomic_uint *hist, threadgroup uint *simd_counts,
+                                    threadgroup uint *out, uint bins, uint wanted, uint tid, uint lane, uint sg) {
+   const uint cnt = tid < bins ? atomic_load_explicit(&hist[bins - 1 - tid], memory_order_relaxed) : 0u;
+@@ -580,6 +717,7 @@ template <uint Threads>
  inline void indexer_select_row(device const float *s, uint complete, uint words, device uint *bits, uint top_blocks,
                                 threadgroup IndexerSelectScratch &x, uint tid, uint lane, uint sg) {
    constexpr uint kBins = 1u << kSelectBits;
@@ -469,7 +498,7 @@ index cc19ab3..b9d7ea0 100644
    if (complete <= top_blocks) {
      // Blocks 0..complete, the tail included; later bits stay clear.
      for (uint w = tid; w < words; w += Threads) {
-@@ -589,52 +724,95 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
+@@ -589,52 +727,95 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
      }
      return;
    }
@@ -492,7 +521,7 @@ index cc19ab3..b9d7ea0 100644
 +  uint prefix_mask = (kBins - 1) << kShift0;
 +  uint wanted = x.threshold[1];
 +  bool all = x.threshold[2] != 0;
-+  const uint bin0_count = atomic_load_explicit(&x.histogram[bin0], memory_order_relaxed);
++  const uint bin0_count = x.threshold[3];
 +  // Fast 2-pass path: emit all strictly-above bits (and the tail bit) during
 +  // Pass 2 in contiguous simdgroup runs while gathering bin0's (score, block).
 +  // Remaining radix passes run in TGEM at 1 bin/thread (10-bit on 1024 threads,
@@ -596,7 +625,7 @@ index cc19ab3..b9d7ea0 100644
    const uint per = (words + kSimdgroups - 1) / kSimdgroups;
    const uint w0 = min(sg * per, words), w1 = min(w0 + per, words);
    uint before = 0;
-@@ -683,7 +861,7 @@ kernel void block_indexer_select(device const float *scores [[buffer(0)]],
+@@ -683,7 +864,7 @@ kernel void block_indexer_select(device const float *scores [[buffer(0)]],
  constant constexpr uint kShardThreads = BLOCK_INDEXER_SELECT_SHARD_THREADS;
  constant constexpr uint kShardBins = BLOCK_INDEXER_SELECT_HIST_BINS;
  constant constexpr uint kShardMaxCands = BLOCK_INDEXER_SELECT_MAX_CANDIDATES;

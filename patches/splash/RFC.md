@@ -2,7 +2,7 @@
 
 ## Context
 
-- **Upstream PR:** [incoai/splash#1088](https://github.com/incoai/splash/pull/1088) (`qwen4-qsa-opt` @ `979e907`)
+- **Upstream PR:** [incoai/splash#1088](https://github.com/incoai/splash/pull/1088) (`qwen4-qsa-opt` @ `1d0a4fd`)
 - **Splash version:** `main` at `9075511` (post `#1041`, `#992`, `#1044`, `#1098`)
 - **Hardware / OS:** Apple M5 Pro (20-core GPU, 48 GB unified memory, macOS 27.2, Metal 4) + independent Apple9 validation on 80-core Apple M3 Ultra (512 GB, macOS 26.5.1)
 - **Target models:** Qwen4 QSA models — `Qwen4-35B-A3B` (`_kv2_g8_vt`, 16Q/2KV, 10 QSA layers) and `Qwen3.8-Flash-Next` (`_kv2_g12_vt`, 24Q/2KV, 12 QSA layers)
@@ -25,7 +25,7 @@ The prototype is split into two self-contained commits that can be reviewed/merg
 - **`runtime/metal/kernels/shared/sparse_attention.metal`**: Compile `attention_q8q_sparse[_located]_kv2_g{12,8}_vt` while cleanly preserving `SplashKvNvfp4` (`#1098`).
 - **`runtime/ops/PagedAttention.cpp`**: Remove the `!sparse` special case so sparse INT8 attention shares `calibration.int8QueriesFromPages` (8 pages/split on Apple10/11, `kNever` on Apple9), wiring `locatedSplitPipeline_` identically.
 
-### Part 2 — Tiled 64-Row QSA Block Indexer + 2-Pass 12-Bit Ballot Select (`979e907`, **100% Bit-Exact**)
+### Part 2 — Tiled 64-Row QSA Block Indexer + 2-Pass 12-Bit Ballot Select (`1d0a4fd`, **100% Bit-Exact**)
 - **`runtime/metal/kernels/shared/block_indexer.metal`**, **`runtime/ops/BlockIndexer.cpp`**, **`runtime/metal/abi/BlockIndexer.h`**:
   - **64-row key reuse + block loop (`block_indexer_score`)**: Each threadgroup reads `q` directly from device memory across two 32-row (`M = 128`) `matmul2d` passes sharing each staged 32-block key tile (**8× less key DRAM bandwidth**, 24 KiB TGEM), looping over up to 8 consecutive 32-block steps per threadgroup with uniform per-simdgroup page lookup (zero extra barrier) and `float4` ReLU-sum score stores. Odd non-64-multiple tail batches run a dedicated union-aliased 8-row `block_indexer_score_small` (`16 KiB` TGEM).
   - **Separate union-aliased verify kernels (`block_indexer_score_tree` at 16 KiB / `block_indexer_score_tree16` at 24 KiB)**: Adopts `#992`'s union aliasing so `score_tree` stays at 16 KiB (2 TGs/core) and `score_tree16` shrinks from 32 KiB to 24 KiB; full 8-row and 16-row lanes read `q` directly from device memory across multi-step block loops.
@@ -35,7 +35,7 @@ The prototype is split into two self-contained commits that can be reviewed/merg
 
 Total diff: 7 runtime files + 4 test/golden files (`+530 / -254`); `runtime/engine` production line count is unchanged (`35611 / 35611`).
 
-## M5 Pro Official ABBA Measurements (`979e907` vs `main` `9075511`, `--qsa indexer`)
+## M5 Pro Official ABBA Measurements (`1d0a4fd` vs `main` `9075511`, `--qsa indexer`)
 
 Measured on Apple M5 Pro (20-core GPU, 48 GB) comparing latest `main` (`9075511`, `baseline-9075511.metallib`) vs Parts 1+2 combined (`splash.metallib`). Every case runs the full QSA pipeline (`project + pool + score + select + block_lists + sparse_attention + sparse_reduce`).
 
@@ -80,7 +80,7 @@ Measured on Apple M5 Pro (20-core GPU, 48 GB) comparing latest `main` (`9075511`
 Independently tested on PR `#1088` by `@CarloArpini` under Metal Shader Validation (`b70b8a19` vs `fff7d4e0`, Apple9 where `q8q` is off):
 - Every correctness test and `attention-sweep` digest matched bit-for-bit.
 - Whole QSA layer **−1.4% to −6.3%** faster across all 18 prefill & verify cases (zero regressions); 128K–252K prefill indexer **−7% to −12%**; `--qsa overlapping` sparse attention **−3.1%** (`18.08 → 17.51 ms`).
-- Small 32K indexer overhead (`+1% to +9%` on 80 cores) directly motivated `kMinScoreGroups = 256`, union-aliased 16 KiB/24 KiB tiles, and zero-loop 1-bin/thread `indexer_fast_threshold` in `979e907`.
+- Small 32K indexer overhead (`+1% to +9%` on 80 cores) and a subsequent overflow-path `histogram[bin0]` WAR race on 80-core M3 Ultra directly motivated `kMinScoreGroups = 256`, union-aliased 16 KiB/24 KiB tiles, zero-loop 1-bin/thread `indexer_fast_threshold`, and `threshold[3]` bin-count publication in `1d0a4fd`.
 
 ## Verification Completed
 

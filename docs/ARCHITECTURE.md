@@ -55,7 +55,7 @@ Source: [`kernels/qsa_block_indexer.metal`](../kernels/qsa_block_indexer.metal) 
 2. **Cache-Bounded Batching + 2-Pass 12-Bit Fused-Ballot Select (`qsa_indexer_select_2pass`)**:
    - Caps each `score → select` batch working set to **32 MiB** (`8M` floats) so `scores` stay SLC-resident instead of spilling at 256K (`64 MiB`).
    - **Pass 1 (DRAM)**: 12-bit (`4096`-bin, `16 KiB`) histogram over non-negative ReLU FP32 scores (IEEE-754 uint order == float order).
-   - **Pass 2 (DRAM, fused)**: Emits all strictly-above bitmap words (and the causal tail bit) via `simd_ballot` while simultaneously gathering `bin0`'s `(score, block)` pairs into TGEM (`<= 1920` candidates, `31,792 B < 32 KiB`).
+   - **Pass 2 (DRAM, fused)**: Emits all strictly-above bitmap words (and the causal tail bit) via `simd_ballot` while simultaneously gathering `bin0`'s `(score, block)` pairs into TGEM (`<= 1920` candidates, `31,808 B < 32 KiB`; `bin0_count` is published via `threshold[3]` before the Pass-1 barrier so the overflow `else` branch never races against `histogram` zeroing).
    - **Zero-Loop 1-Bin/Thread TGEM Refinement**: Runs `1-bin/thread` sub-passes over `x.candidates` (`8`-bit = `256` bins on 256 threads in standalone; `10`-bit = `1024` bins on 1024 threads / `8`-bit on 256 threads in Splash) with single predicated clear (`if (tid < bins)`) and loop-free `qsa_fast_threshold`, then ORs winning `bin0` bits directly into the bitmap via `atomic_fetch_or`.
    - **Exact Tie-Break / Overflow Fallback**: If `bin0_count > 1920` or an exact score tie lands at rank `512`, falls back to a deterministic bitmap pass breaking ties toward earlier block indices — **100% bit-for-bit identical** to FP64 CPU reference and naive multi-pass radix select.
 
@@ -77,7 +77,7 @@ Source: [`kernels/qsa_block_indexer.metal`](../kernels/qsa_block_indexer.metal) 
 
 ## 5. Complete Official Splash ABBA Benchmarks
 
-### 5.1 Apple M5 Pro (`main` at `9075511` vs PR `#1088` `979e907`)
+### 5.1 Apple M5 Pro (`main` at `9075511` vs PR `#1088` `1d0a4fd`)
 
 Measured inside [incoai/splash](https://github.com/incoai/splash) (`main` at `9075511` — already including `#1041` 4-barrier sparse attention, `#992` 16 KiB aliased score tiles, `#1044` sharded decode select, and `#1098` NVFP4 KV) running the full QSA layer (`project + pool + score + select + block_lists + sparse_attention + sparse_reduce`) in interleaved ABBA order:
 
@@ -136,7 +136,7 @@ Independently benchmarked on [incoai/splash#1088](https://github.com/incoai/spla
 | verify `L=1/4, R=8/16` | 32K / 128K / 252K | **−1.4% to −4.3%** (all 12 cases faster) | — | 128K–252K up to **−8%** *(32K +2%–+9%)* |
 
 - On `--qsa overlapping` (`R=2048`, sparse attention alone), vectorized softmax cut latency from **`18.08 → 17.51 ms` (−3.1%)** at both 32K and 128K, with **0 output digest diffs**.
-- The small 32K indexer overhead (`+1% to +9%`, a few µs on 80 cores) led directly to the `979e907` / standalone upgrades (`kMinScoreGroups = 256`, union-aliased `16 KiB` / `24 KiB` score tiles, and zero-loop 1-bin/thread `fast_threshold` TGEM refinement).
+- The small 32K indexer overhead (`+1% to +9%`, a few µs on 80 cores) led directly to the `1d0a4fd` / standalone upgrades (`kMinScoreGroups = 256`, union-aliased `16 KiB` / `24 KiB` score tiles, zero-loop 1-bin/thread `fast_threshold` TGEM refinement, and `threshold[3]` bin-count publication eliminating the overflow-path `histogram` WAR race spotted on 80-core M3 Ultra).
 
 ---
 
@@ -176,11 +176,11 @@ Independently benchmarked on [incoai/splash#1088](https://github.com/incoai/spla
 ## 7. Full Verification Matrix
 
 - **Standalone (`MTL_SHADER_VALIDATION=1 ./build/test_qsa_metal`, 19/19 PASS, `-Wall -Wextra -Werror`)**:
-  - TGEM verified: `GQA-8 q8/q8q = 21,584 B`, `GQA-12 q8/q8q = 28,112 B`, `tiled64 = 24,576 B`, `verify8 = 16,384 B`, `verify16 = 24,576 B`, `select2pass = 31,792 B`.
+  - TGEM verified: `GQA-8 q8/q8q = 21,584 B`, `GQA-12 q8/q8q = 28,112 B`, `tiled64 = 24,576 B`, `verify8 = 16,384 B`, `verify16 = 24,576 B`, `select2pass = 31,808 B`.
   - `q8_vec` vs `q8_scalar`: **0 bit mismatches** across all `GQA-8` and `GQA-12` dense/sparse/growing-maxima/edge cases.
   - `q8q` vs FP64 CPU oracle: **`cosine = 0.999996–0.999997`** (`rel_l2 = 0.0026–0.0029`), exact `0` / `NaN` / `+Inf` propagation.
   - Block Indexer & Block-List Builder: **0 bitmap diffs**, **0 block-list diffs**, FP64 score max error `<= 2.2e-7`, plus all 4 adversarial select stress tests (`exact_tie_rank512`, `bin0_overflow_3200`, `all_zeros_global_tie`, `pass1_exact_all`).
-- **Upstream Splash Verification (`main` `9075511` / PR `#1088` `979e907`)**:
+- **Upstream Splash Verification (`main` `9075511` / PR `#1088` `1d0a4fd`)**:
   - `make check-source`: **PASS** (`runtime/engine: 35611 / 35611` production line budget).
   - `MTL_SHADER_VALIDATION=1 ./build/engine-tests/qwen4-kernels` & `qwen4-kernels ... bitwise` (including sharded decode rank tests), `q8-flash-attention`, `paged-attention-plan` (INT8, BF16, NVFP4, 8K located), `execution-plans`, `model-execution-plans`, `dev/tests/attention_sweep_cli.sh`: **ALL PASS**.
   - `./build/engine-tests/kernel-selection --library build/splash.metallib dev/tests/engine/kernel_selection_golden.txt`: **PASS** across all **1,482 pipelines** and **6,219,526 plans** of 15 Apple Silicon devices (**5,550/5,550** golden groups; only the 42 Apple10/11 sparse INT8 groups updated).

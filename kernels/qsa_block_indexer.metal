@@ -230,7 +230,7 @@ struct QsaSelectScratch {
   uint candidate_blocks[MaxCandidates];
   atomic_uint candidate_count;
   uint simd_counts[kSelectThreads / 32u];
-  uint threshold[3];
+  uint threshold[4];
 };
 
 template <uint SelectBits, uint MaxCandidates, uint StepBits = SelectBits>
@@ -267,6 +267,7 @@ inline void qsa_radix_threshold(threadgroup QsaSelectScratch<SelectBits, MaxCand
         x.threshold[0] = bins - 1u - (tid * kRun + j);
         x.threshold[1] = wanted - above;
         x.threshold[2] = uint(run[j] == wanted - above);
+        x.threshold[3] = run[j];
         break;
       }
       above += run[j];
@@ -546,8 +547,7 @@ kernel void qsa_indexer_select_naive(device const float *scores [[buffer(0)]],
     wanted = x.threshold[1];
     all = x.threshold[2] != 0u;
 
-    if (!all && !gathered &&
-        atomic_load_explicit(&x.histogram[x.threshold[0]], memory_order_relaxed) <= kMaxCand) {
+    if (!all && !gathered && x.threshold[3] <= kMaxCand) {
       if (tid == 0u)
         atomic_store_explicit(&x.candidate_count, 0u, memory_order_relaxed);
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -618,7 +618,7 @@ kernel void qsa_indexer_select_2pass(device const float *scores [[buffer(0)]],
   uint prefix_mask = (kBins - 1u) << kShift0;
   uint wanted = x.threshold[1];
   bool all = x.threshold[2] != 0u;
-  const uint bin0_count = atomic_load_explicit(&x.histogram[bin0], memory_order_relaxed);
+  const uint bin0_count = x.threshold[3];
 
   // Fast 2-pass path: emit all strictly-above bits via simd_ballot in Pass 2 while
   // gathering bin0's (score, block) pairs into TGEM (<= 1920 candidates).
