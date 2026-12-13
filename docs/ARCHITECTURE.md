@@ -121,22 +121,30 @@ Measured inside [incoai/splash](https://github.com/incoai/splash) (`main` at `90
 
 *(Earlier M5 Pro ABBA against pre-`#1041`/`#992` `main` at `fff7d4e` measured **1.43×–1.66×** on Flash-Next and **1.22×–1.51×** on Qwen4-35B-A3B; after rebasing onto `9075511`, both baseline and ZenQSA-Metal improved in absolute latency while ZenQSA-Metal retains a **1.43×–1.50×** long-context advantage. In-process 3-way attribution for Part 1 alone also confirmed zero regressions across all 36 `overlapping` cases.)*
 
-### 5.2 Independent Apple9 Cross-Validation (80-Core Apple M3 Ultra, 512 GB)
+### 5.2 Independent Community Validation (80-Core M3 Ultra & 16-Core M5 Pro)
 
-Independently benchmarked on [incoai/splash#1088](https://github.com/incoai/splash/pull/1088#issuecomment-7548770358) by Splash contributor `@CarloArpini` (macOS 26.5.1, `b70b8a19` vs `fff7d4e0`, `--shapes fn --qsa indexer`, ABBA, Metal Shader Validation enabled). Because `q8q` is Apple10/11-only, Apple9 isolates vectorized softmax + the bit-exact tiled/2-pass Block Indexer:
+#### 80-Core Apple M3 Ultra (512 GB, Apple9) — `@CarloArpini`
 
-| Case (`Qwen3.8-Flash-Next`) | History | Fused Layer (`base → PR`) | Attention Part | Indexer Part |
-|---|---:|---|---|---|
-| prefill `R=512` | 32K | `5.108 → 4.997 ms` (**−2.2%**) | `4.739 → 4.604 ms` | `0.388 → 0.400 ms` *(+3%)* |
-| prefill `R=2048` | 32K | `17.416 → 16.839 ms` (**−3.3%**) | `15.870 → 15.307 ms` | `1.547 → 1.569 ms` *(+1%)* |
-| prefill `R=512` | 128K | `6.865 → 6.609 ms` (**−3.7%**) | `5.643 → 5.496 ms` | `1.191 → 1.103 ms` (**−7%**) |
-| prefill `R=2048` | 128K | `23.709 → 22.704 ms` (**−4.2%**) | `19.122 → 18.552 ms` | `4.724 → 4.234 ms` (**−10%**) |
-| prefill `R=512` | 252K | `8.518 → 8.093 ms` (**−5.0%**) | `6.165 → 6.015 ms` | `2.354 → 2.093 ms` (**−11%**) |
-| prefill `R=2048` | 252K | `30.495 → 28.571 ms` (**−6.3%**) | `20.953 → 20.190 ms` | `9.389 → 8.297 ms` (**−12%**) |
-| verify `L=1/4, R=8/16` | 32K / 128K / 252K | **−1.4% to −4.3%** (all 12 cases faster) | — | 128K–252K up to **−8%** *(32K +2%–+9%)* |
+Independently verified on [incoai/splash#1088](https://github.com/incoai/splash/pull/1088#issuecomment-7614156763) (`1d0a4fd3` vs `main` `90755113`, macOS 26.5.1, quiet GPU, ABBA, Metal Shader Validation enabled). Because `q8q` is Apple10/11-only, Apple9 isolates vectorized softmax + the bit-exact tiled/2-pass Block Indexer:
 
-- On `--qsa overlapping` (`R=2048`, sparse attention alone), vectorized softmax cut latency from **`18.08 → 17.51 ms` (−3.1%)** at both 32K and 128K, with **0 output digest diffs**.
-- The small 32K indexer overhead (`+1% to +9%`, a few µs on 80 cores) led directly to the `1d0a4fd` / standalone upgrades (`kMinScoreGroups = 256`, union-aliased `16 KiB` / `24 KiB` score tiles, zero-loop 1-bin/thread `fast_threshold` TGEM refinement, and `threshold[3]` bin-count publication eliminating the overflow-path `histogram` WAR race spotted on 80-core M3 Ultra).
+| Case (`--qsa indexer`) | History | `Qwen3.8-Flash-Next` (INT8 KV) | `Qwen4-35B-A3B` (NVFP4 KV) |
+|---|---:|---:|---:|
+| prefill `R=512 / 2048` | 32K | **−2.0% / −1.7%** | **−0.6% / −0.9%** |
+| verify `L=1, R=8 / 16` | 32K | **−3.8% / −2.3%** | **−3.3% / −1.2%** |
+| verify `L=4, R=8 / 16` | 32K | **−1.5% / −1.4%** | **−0.8% / +0.6%** *(±1–2 µs)* |
+| prefill `R=2048` | 128K | **−3.6%** | **−2.9%** |
+| prefill `R=2048` | 252K | **−4.4%** | **−4.0%** |
+| verify `L=4, R=16` | 252K | **−3.5%** | **−3.6%** |
+
+- **End-to-end 131K `Qwen4-35B-A3B` (`decode-profile`)**: **`5/5`** PR runs matched `main`'s exact output digest (`ffa48406…`) and speculative acceptance (**`3.00`** tokens/cycle).
+- **Stress & Shader Validation**: `qwen4-kernels` passed **`12/12`** on a quiet GPU and **`195/195`** concurrently alongside 131K model runs; `qwen4-kernels` (+ `bitwise`), `q8-flash-attention`, `paged-attention-plan`, and `kernel-selection` all passed under `MTL_SHADER_VALIDATION=1` with **0 digest diffs**.
+- Earlier Apple9 profiling on `b70b8a19` spotted `+1% to +9%` 32K indexer overhead and an overflow-path `histogram[bin0]` WAR race under heavy 80-core contention, which directly led to `kMinScoreGroups = 256`, union-aliased `16 KiB` / `24 KiB` tiles, zero-loop 1-bin/thread `fast_threshold`, and `threshold[3]` bin-count publication (eliminating both with zero measurable cost).
+
+#### 16-Core Apple M5 Pro (Apple10) — `@pseudobacon`
+
+Independently reviewed on [incoai/splash#1088](https://github.com/incoai/splash/pull/1088#issuecomment-7648697220):
+- `q8_flash_attention_metal_test`: **948/948** assertions PASS (`476` `q8q`-specific, `cosine = 0.999995`), `test-engine-cpu`: `9/9` PASS.
+- `Qwen3.8-Flash-Next` prefill: `65K: 35.40 → 24.73 ms` (**`1.431×`**), `131K: 44.51 → 30.26 ms` (**`1.471×`**); `Qwen4-35B-A3B` prefill `131K: 26.88 → 18.80 ms` (**`1.430×`**); verify up to **`1.152×`**.
 
 ---
 
@@ -180,8 +188,8 @@ Independently benchmarked on [incoai/splash#1088](https://github.com/incoai/spla
   - `q8_vec` vs `q8_scalar`: **0 bit mismatches** across all `GQA-8` and `GQA-12` dense/sparse/growing-maxima/edge cases.
   - `q8q` vs FP64 CPU oracle: **`cosine = 0.999996–0.999997`** (`rel_l2 = 0.0026–0.0029`), exact `0` / `NaN` / `+Inf` propagation.
   - Block Indexer & Block-List Builder: **0 bitmap diffs**, **0 block-list diffs**, FP64 score max error `<= 2.2e-7`, plus all 4 adversarial select stress tests (`exact_tie_rank512`, `bin0_overflow_3200`, `all_zeros_global_tie`, `pass1_exact_all`).
-- **Upstream Splash Verification (`main` `9075511` / PR `#1088` `1d0a4fd`)**:
-  - `make check-source`: **PASS** (`runtime/engine: 35611 / 35611` production line budget).
-  - `MTL_SHADER_VALIDATION=1 ./build/engine-tests/qwen4-kernels` & `qwen4-kernels ... bitwise` (including sharded decode rank tests), `q8-flash-attention`, `paged-attention-plan` (INT8, BF16, NVFP4, 8K located), `execution-plans`, `model-execution-plans`, `dev/tests/attention_sweep_cli.sh`: **ALL PASS**.
-  - `./build/engine-tests/kernel-selection --library build/splash.metallib dev/tests/engine/kernel_selection_golden.txt`: **PASS** across all **1,482 pipelines** and **6,219,526 plans** of 15 Apple Silicon devices (**5,550/5,550** golden groups; only the 42 Apple10/11 sparse INT8 groups updated).
-  - Independent Apple9 (80-core M3 Ultra) Shader Validation + ABBA verification (`@CarloArpini`): **ALL PASS**, **0 output digest diffs**.
+- **Upstream Splash Verification (`main` `2589261` / Splash 1.8.1 / PR `#1088` `553438b`)**:
+  - `make check-source`: **PASS** (`runtime/engine: 36384 / 36384` production line budget).
+  - `MTL_SHADER_VALIDATION=1 ./build/engine-tests/qwen4-kernels` & `qwen4-kernels ... bitwise`, `MTL_SHADER_VALIDATION=1 ./build/engine-tests/paged-attention-plan build/engine-tests/production-and-test.metallib` (CPU + full GPU, incl. `q8q_sparse[_located][_halves]`, BF16, NVFP4, 8K located), `execution-plans`, `model-execution-plans`, `dev/tests/attention_sweep_cli.sh`, `MTL_SHADER_VALIDATION=1 attention-sweep --qsa indexer --shapes fn,q4`: **ALL PASS**.
+  - `./build/engine-tests/kernel-selection --library build/splash.metallib dev/tests/engine/kernel_selection_golden.txt`: **PASS** across all **1,707 pipelines** and **7,057,454 plans** of 15 Apple Silicon devices (**5,565/5,565** golden groups; only the 42 Apple10/11 sparse INT8 groups updated).
+  - Independent community validations: 80-core M3 Ultra (`@CarloArpini`, `195/195` concurrent stress + `5/5` bit-exact 131K `Qwen4-35B-A3B` `decode-profile`), 16-core M5 Pro (`@pseudobacon`, `948/948` `q8_flash_attention` assertions), and Splash 1.8.1 production deployment (`@kelvincht`): **ALL PASS**.

@@ -1,4 +1,4 @@
-From 1d0a4fd340a31b065a7645c7a5fddd4af7792cc7 Mon Sep 17 00:00:00 2001
+From 553438b68b1407c172dcfb4854998986cab13447 Mon Sep 17 00:00:00 2001
 From: Yingwei Song <56505931+wrencanfly@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 15:46:46 -0800
 Subject: [PATCH 2/2] Accelerate Qwen4 QSA block indexer with 64-row tiled
@@ -11,7 +11,7 @@ Subject: [PATCH 2/2] Accelerate Qwen4 QSA block indexer with 64-row tiled
  3 files changed, 359 insertions(+), 156 deletions(-)
 
 diff --git a/runtime/metal/abi/BlockIndexer.h b/runtime/metal/abi/BlockIndexer.h
-index 9e3e68b..6e8a771 100644
+index 9fc9214..6ea8e60 100644
 --- a/runtime/metal/abi/BlockIndexer.h
 +++ b/runtime/metal/abi/BlockIndexer.h
 @@ -44,11 +44,14 @@
@@ -33,10 +33,10 @@ index 9e3e68b..6e8a771 100644
  // The select kernel's threads, a threadgroup per row, and its sharded long-
  // context scratch layout per row: up to BLOCK_INDEXER_SELECT_MAX_SHARDS
 diff --git a/runtime/metal/kernels/shared/block_indexer.metal b/runtime/metal/kernels/shared/block_indexer.metal
-index cc19ab3..c6e4885 100644
+index 2a62fbd..67e5f86 100644
 --- a/runtime/metal/kernels/shared/block_indexer.metal
 +++ b/runtime/metal/kernels/shared/block_indexer.metal
-@@ -327,45 +327,81 @@ kernel void block_indexer_commit(device const bfloat *keys [[buffer(0)]],
+@@ -392,45 +392,81 @@ kernel void block_indexer_commit(device const bfloat *keys [[buffer(0)]],
                          anchor, end, tid);
  }
  
@@ -141,7 +141,7 @@ index cc19ab3..c6e4885 100644
    auto q0 = qt.template slice<D, M>(0, 0);
    auto k0 = kt.template slice<D, N>(0, 0);
    constexpr auto descriptor =
-@@ -373,124 +409,221 @@ inline void indexer_tile_products(threadgroup IndexerScoreTile &tile) {
+@@ -438,124 +474,221 @@ inline void indexer_tile_products(threadgroup IndexerScoreTile &tile) {
    matmul2d<descriptor, execution_simdgroups<kScoreThreads / 32>> product;
    auto dots = product.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
    product.run(q0, k0, dots);
@@ -442,7 +442,7 @@ index cc19ab3..c6e4885 100644
  // A row's bitmap of attended blocks, a threadgroup per row. A row with at
  // most top_blocks complete blocks attends causally to all of them; past
  // that, to the top_blocks highest-scoring complete blocks (ties broken
-@@ -510,22 +643,25 @@ kernel void block_indexer_score_tree(device const bfloat *queries [[buffer(0)]],
+@@ -575,22 +708,25 @@ kernel void block_indexer_score_tree(device const bfloat *queries [[buffer(0)]],
  // writes the words the tiles that hold it list from (attention_block_lists:
  // up to their last row's tail, at most BLOCK_INDEXER_TILE_SLACK blocks past
  // its own).
@@ -473,7 +473,7 @@ index cc19ab3..c6e4885 100644
  template <uint Threads>
  inline void indexer_threshold(threadgroup IndexerSelectScratch &x, uint bins, uint wanted, uint tid, uint lane,
                                uint sg) {
-@@ -550,6 +686,7 @@ inline void indexer_threshold(threadgroup IndexerSelectScratch &x, uint bins, ui
+@@ -615,6 +751,7 @@ inline void indexer_threshold(threadgroup IndexerSelectScratch &x, uint bins, ui
          x.threshold[0] = bins - 1 - (tid * kRun + j);
          x.threshold[1] = wanted - above;
          x.threshold[2] = run[j] == wanted - above;
@@ -481,7 +481,7 @@ index cc19ab3..c6e4885 100644
          break;
        }
        above += run[j];
-@@ -557,7 +694,7 @@ inline void indexer_threshold(threadgroup IndexerSelectScratch &x, uint bins, ui
+@@ -622,7 +759,7 @@ inline void indexer_threshold(threadgroup IndexerSelectScratch &x, uint bins, ui
    threadgroup_barrier(mem_flags::mem_threadgroup);
  }
  
@@ -490,7 +490,7 @@ index cc19ab3..c6e4885 100644
  inline void indexer_fast_threshold(threadgroup atomic_uint *hist, threadgroup uint *simd_counts,
                                     threadgroup uint *out, uint bins, uint wanted, uint tid, uint lane, uint sg) {
    const uint cnt = tid < bins ? atomic_load_explicit(&hist[bins - 1 - tid], memory_order_relaxed) : 0u;
-@@ -580,6 +717,7 @@ template <uint Threads>
+@@ -645,6 +782,7 @@ template <uint Threads>
  inline void indexer_select_row(device const float *s, uint complete, uint words, device uint *bits, uint top_blocks,
                                 threadgroup IndexerSelectScratch &x, uint tid, uint lane, uint sg) {
    constexpr uint kBins = 1u << kSelectBits;
@@ -498,7 +498,7 @@ index cc19ab3..c6e4885 100644
    if (complete <= top_blocks) {
      // Blocks 0..complete, the tail included; later bits stay clear.
      for (uint w = tid; w < words; w += Threads) {
-@@ -589,52 +727,95 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
+@@ -654,52 +792,95 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
      }
      return;
    }
@@ -625,7 +625,7 @@ index cc19ab3..c6e4885 100644
    const uint per = (words + kSimdgroups - 1) / kSimdgroups;
    const uint w0 = min(sg * per, words), w1 = min(w0 + per, words);
    uint before = 0;
-@@ -683,7 +864,7 @@ kernel void block_indexer_select(device const float *scores [[buffer(0)]],
+@@ -748,7 +929,7 @@ kernel void block_indexer_select(device const float *scores [[buffer(0)]],
  constant constexpr uint kShardThreads = BLOCK_INDEXER_SELECT_SHARD_THREADS;
  constant constexpr uint kShardBins = BLOCK_INDEXER_SELECT_HIST_BINS;
  constant constexpr uint kShardMaxCands = BLOCK_INDEXER_SELECT_MAX_CANDIDATES;
@@ -635,7 +635,7 @@ index cc19ab3..c6e4885 100644
  inline device uchar *indexer_select_row_scratch(device uchar *scratch, uint row) {
    return scratch + ulong(row) * BLOCK_INDEXER_SELECT_SCRATCH_ROW_BYTES;
 diff --git a/runtime/ops/BlockIndexer.cpp b/runtime/ops/BlockIndexer.cpp
-index 9ee5ba7..08b30ec 100644
+index 7a9313c..5b1d8ef 100644
 --- a/runtime/ops/BlockIndexer.cpp
 +++ b/runtime/ops/BlockIndexer.cpp
 @@ -130,14 +130,30 @@ void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer quer
@@ -676,7 +676,7 @@ index 9ee5ba7..08b30ec 100644
      graph.add("block_indexer_select", {scores, mask}, params, {params.rows, 1, 1},
                {BLOCK_INDEXER_SELECT_THREADS, 1, 1});
    }
-@@ -198,14 +214,17 @@ void BlockIndexer::addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer
+@@ -235,14 +251,17 @@ void BlockIndexer::addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer
    requireBytes(blockKeys, uint64_t{rows.rows} * kKeyBytes, "indexer block keys");
    requireBytes(scores, uint64_t{rows.rows} * rows.scoreStride * sizeof(float), "indexer score");
    const auto tables = laneBindings(rows.index.tables);

@@ -2,9 +2,9 @@
 
 ## Context
 
-- **Upstream PR:** [incoai/splash#1088](https://github.com/incoai/splash/pull/1088) (`qwen4-qsa-opt` @ `1d0a4fd`)
-- **Splash version:** `main` at `9075511` (post `#1041`, `#992`, `#1044`, `#1098`)
-- **Hardware / OS:** Apple M5 Pro (20-core GPU, 48 GB unified memory, macOS 27.2, Metal 4) + independent Apple9 validation on 80-core Apple M3 Ultra (512 GB, macOS 26.5.1)
+- **Upstream PR:** [incoai/splash#1088](https://github.com/incoai/splash/pull/1088) (`qwen4-qsa-opt` @ `553438b`, commits `6531b0b` + `553438b`)
+- **Splash version:** **Splash 1.8.1** `main` at `2589261` (post `#1193` `_halves` verify splits, `#1041`, `#992`, `#1044`, `#1098`)
+- **Hardware / OS:** Apple M5 Pro (20-core GPU, 48 GB, macOS 27.2, Metal 4) + independent community validations on 80-core Apple M3 Ultra (512 GB, Apple9) and 16-core Apple M5 Pro (Apple10)
 - **Target models:** Qwen4 QSA models — `Qwen4-35B-A3B` (`_kv2_g8_vt`, 16Q/2KV, 10 QSA layers) and `Qwen3.8-Flash-Next` (`_kv2_g12_vt`, 24Q/2KV, 12 QSA layers)
 
 Profiling full QSA layers (`attention-sweep --shapes fn --qsa indexer`) from 8K to 256K on Apple M5 Pro shows two complementary bottlenecks across the QSA pipeline:
@@ -18,14 +18,14 @@ Profiling full QSA layers (`attention-sweep --shapes fn --qsa indexer`) from 8K 
 
 The prototype is split into two self-contained commits that can be reviewed/merged either together or as stacked PRs:
 
-### Part 1 — INT8-Query (`q8q`) Sparse Attention + Vectorized Softmax (`c85fa0f`)
+### Part 1 — INT8-Query (`q8q`) Sparse Attention + Vectorized Softmax (`6531b0b`)
 - **`runtime/metal/kernels/common/sparse_attention_tile.h`**:
-  - Vectorize `splash_sparse_softmax_lane` to `vec<Score, 4>` / `float4` / `bfloat4` (bit-for-bit identical output on existing `q8` kernels; also speeds up Apple9 M3/M4 by 3–6%).
-  - Add `bool Int8Queries = false` to `splash_sparse_attention_tile`: quantize queries into the split's `partials` slot via `splash_attention_query_codes`, keep per-pass `score_scale` in registers (**+0 B** threadgroup memory: `28144 B` for `_kv2_g12_vt`, `21616 B` for `_kv2_g8_vt`), fold the one-time `mem_device` fence into `#1041`'s single pre-loop `load_step_meta(begin)` barrier (zero per-step branch), and run `int8_t × int8_t -> int` `matmul2d`.
-- **`runtime/metal/kernels/shared/sparse_attention.metal`**: Compile `attention_q8q_sparse[_located]_kv2_g{12,8}_vt` while cleanly preserving `SplashKvNvfp4` (`#1098`).
-- **`runtime/ops/PagedAttention.cpp`**: Remove the `!sparse` special case so sparse INT8 attention shares `calibration.int8QueriesFromPages` (8 pages/split on Apple10/11, `kNever` on Apple9), wiring `locatedSplitPipeline_` identically.
+  - Vectorize `splash_sparse_softmax_lane` to `vec<Score, 4>` / `float4` / `bfloat4` (bit-for-bit identical output on existing `q8` kernels; also speeds up Apple9 M3/M4).
+  - Add `bool Int8Queries = false` to `splash_sparse_attention_tile`: quantize queries into the part's disjoint `partials + part * D` slot (supporting both full tiles and 1.8.1's `_halves` verify splits) via `splash_attention_query_codes`, keep per-pass `score_scale` in registers (**+0 B** TGEM), fold the one-time `mem_device` fence into `#1041`'s single pre-loop `load_step_meta(begin)` barrier (zero per-step branch), and run `int8_t × int8_t -> int` `matmul2d`.
+- **`runtime/metal/kernels/shared/sparse_attention.metal`**: Compile `attention_q8q_sparse[_located][_halves]_kv2_g{12,8}_vt` via `SPARSE_SPLITS` while cleanly preserving `SplashKvNvfp4` (`#1098`).
+- **`runtime/ops/PagedAttention.cpp`**: Remove the `!sparse` special case so sparse INT8 attention shares `calibration.int8QueriesFromPages` (8 pages/split on Apple10/11, `kNever` on Apple9), wiring `locatedSplitPipeline_` with `_halves` identically.
 
-### Part 2 — Tiled 64-Row QSA Block Indexer + 2-Pass 12-Bit Ballot Select (`1d0a4fd`, **100% Bit-Exact**)
+### Part 2 — Tiled 64-Row QSA Block Indexer + 2-Pass 12-Bit Ballot Select (`553438b`, **100% Bit-Exact**)
 - **`runtime/metal/kernels/shared/block_indexer.metal`**, **`runtime/ops/BlockIndexer.cpp`**, **`runtime/metal/abi/BlockIndexer.h`**:
   - **64-row key reuse + block loop (`block_indexer_score`)**: Each threadgroup reads `q` directly from device memory across two 32-row (`M = 128`) `matmul2d` passes sharing each staged 32-block key tile (**8× less key DRAM bandwidth**, 24 KiB TGEM), looping over up to 8 consecutive 32-block steps per threadgroup with uniform per-simdgroup page lookup (zero extra barrier) and `float4` ReLU-sum score stores. Odd non-64-multiple tail batches run a dedicated union-aliased 8-row `block_indexer_score_small` (`16 KiB` TGEM).
   - **Separate union-aliased verify kernels (`block_indexer_score_tree` at 16 KiB / `block_indexer_score_tree16` at 24 KiB)**: Adopts `#992`'s union aliasing so `score_tree` stays at 16 KiB (2 TGs/core) and `score_tree16` shrinks from 32 KiB to 24 KiB; full 8-row and 16-row lanes read `q` directly from device memory across multi-step block loops.
@@ -75,21 +75,19 @@ Measured on Apple M5 Pro (20-core GPU, 48 GB) comparing latest `main` (`9075511`
 | verify `h=258048 L=4 R=8` | 0.753 | 0.675 | **1.12x** | 1.30x | 1.03x | `list_entries` exact |
 | verify `h=258048 L=4 R=16` | 1.283 | 1.088 | **1.18x** | — | — | `list_entries` exact |
 
-## Independent Apple9 Cross-Check (80-Core M3 Ultra, 512 GB)
+## Independent Community Cross-Checks
 
-Independently tested on PR `#1088` by `@CarloArpini` under Metal Shader Validation (`b70b8a19` vs `fff7d4e0`, Apple9 where `q8q` is off):
-- Every correctness test and `attention-sweep` digest matched bit-for-bit.
-- Whole QSA layer **−1.4% to −6.3%** faster across all 18 prefill & verify cases (zero regressions); 128K–252K prefill indexer **−7% to −12%**; `--qsa overlapping` sparse attention **−3.1%** (`18.08 → 17.51 ms`).
-- Small 32K indexer overhead (`+1% to +9%` on 80 cores) and a subsequent overflow-path `histogram[bin0]` WAR race on 80-core M3 Ultra directly motivated `kMinScoreGroups = 256`, union-aliased 16 KiB/24 KiB tiles, zero-loop 1-bin/thread `indexer_fast_threshold`, and `threshold[3]` bin-count publication in `1d0a4fd`.
+- **80-Core M3 Ultra (512 GB, Apple9, `@CarloArpini`)**: At `1d0a4fd3` vs `90755113`, **`0/195`** concurrent `qwen4-kernels` stress failures, **`5/5` bit-exact** 131K `Qwen4-35B-A3B` `decode-profile` digests matching `main` (`3.00` tok/cycle), Metal Shader Validation PASS across all suites, and **−1.4% to −4.4%** full-layer gains on Flash-Next (**−0.6% to −4.0%** on Qwen4 NVFP4 KV; indexer up to **−10%**).
+- **16-Core M5 Pro (Apple10, `@pseudobacon`)**: `948/948` `q8_flash_attention` assertions pass (`cosine = 0.999995`), `1.471×` on Flash-Next 131K prefill, `1.430×` on Qwen4-35B-A3B 131K prefill, verify up to `1.152×`.
+- **Production Splash 1.8.1 (`@kelvincht`)**: Deployed in production for `Qwen4-35B-A3B` on Splash 1.8.1; contributed the `#1193` `_halves` `paged-attention-plan` and `kernel-selection` warmup checks now integrated into `6531b0b`.
 
-## Verification Completed
+## Verification Completed (Splash 1.8.1, `553438b`)
 
-- `make check-source`: **PASS** (`runtime/engine: 35611 production lines, budget 35611`)
-- `MTL_SHADER_VALIDATION=1 ./build/engine-tests/qwen4-kernels` & `./build/engine-tests/qwen4-kernels build/splash.metallib bitwise` (incl. sharded decode rank tests): **PASS**
-- `./build/engine-tests/q8-flash-attention` (incl. `int8Queries = true` for `_kv2_g12_vt` and `_kv2_g8_vt`): **PASS**
-- `./build/engine-tests/paged-attention-plan` (incl. INT8, BF16, NVFP4, sparse `q8q` thresholds & `checkLocations` at `history = 8192`): **PASS** (bitwise `q8q_sparse_located == q8q_sparse`)
-- `./build/engine-tests/kernel-selection --library build/splash.metallib dev/tests/engine/kernel_selection_golden.txt`: **PASS** (1,482 pipelines across 6,219,526 plans of 15 devices; 5,550/5,550 golden groups, only the 42 Apple10/11 sparse INT8 groups updated)
-- `./build/engine-tests/execution-plans`, `./build/engine-tests/model-execution-plans`, `bash dev/tests/attention_sweep_cli.sh`: **PASS**
+- `make check-source`: **PASS** (`runtime/engine: 36384 production lines, budget 36384`)
+- `MTL_SHADER_VALIDATION=1 ./build/engine-tests/qwen4-kernels build/splash.metallib` & `bitwise`: **PASS**
+- `MTL_SHADER_VALIDATION=1 ./build/engine-tests/paged-attention-plan build/engine-tests/production-and-test.metallib` (CPU + full GPU, incl. INT8, BF16, NVFP4, `q8q_sparse[_located][_halves]` & `checkLocations` at `history = 8192`): **PASS**
+- `./build/engine-tests/kernel-selection --library build/splash.metallib dev/tests/engine/kernel_selection_golden.txt`: **PASS** (`1,707` pipelines across `7,057,454` plans of 15 devices; `5,565/5,565` golden groups, only the 42 Apple10/11 sparse INT8 groups updated)
+- `./build/engine-tests/execution-plans`, `./build/engine-tests/model-execution-plans`, `bash dev/tests/attention_sweep_cli.sh build/engine-tests/attention-sweep build/splash.metallib`, `MTL_SHADER_VALIDATION=1 attention-sweep --qsa indexer --shapes fn,q4`: **PASS**
 
 ## Questions Before Opening PR(s)
 

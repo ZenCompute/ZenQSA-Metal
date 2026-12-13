@@ -18,7 +18,7 @@ When you feed a full codebase, long paper, or **128K–256K** conversation into 
 - **1.08×–1.18× faster speculative verify** at 131K–258K context (`L=1/4, R=8/16`).
 - **Zero quality loss**: context block selection is **100% bit-for-bit identical** to stock Splash (`list_entries` & digests exact under Metal Shader Validation), and INT8-query sparse attention matches FP64 reference at **`0.999996+` cosine**.
 - **Zero extra unified memory**: **+0 B** workspace and **+0 B** threadgroup memory overhead (with union-aliased `16 KiB` / `24 KiB` verify score tiles) — ideal for 24 GB / 32 GB / 48 GB Macs.
-- **Cross-architecture verified (M3 Ultra + M5 Pro)**: M5 (Apple10+) runs the full stack; independent Apple9 testing on an **80-core M3 Ultra (512 GB)** confirmed bit-exact digests under Metal Shader Validation and **1.4%–6.3%** faster full layers (**7%–12%** faster 128K–252K indexer) with zero regressions.
+- **Community & production verified (M3 Ultra + 16/20-core M5 Pro + Splash 1.8.1)**: Independently validated on an **80-core M3 Ultra** (`0/195` concurrent stress failures, `5/5` bit-exact 131K `Qwen4-35B-A3B` `decode-profile` digests, `−1.4% to −4.4%` layer latency), a **16-core M5 Pro** (`1.43×–1.47×` prefill, cosine `0.999995`), and deployed in production on **Splash 1.8.1** for `Qwen4-35B-A3B`.
 
 ---
 
@@ -51,12 +51,13 @@ Full QSA layer (`project + pool + score + select + block_lists + sparse_attentio
 | | Prefill `258K, R=2048` | 32.47 ms | **21.91 ms** | **1.48×** | **`1.86×`** / `1.21×` *(−106 ms / 10L)* |
 | | Verify `258K, L=4, R=16` | 1.283 ms | **1.088 ms** | **1.18×** | `1.30×` *(L=4 R=8 idx)* / `1.03×` |
 
-### 2. Independent Apple9 Verification (80-Core Apple M3 Ultra, 512 GB)
+### 2. Independent Community Validation (M3 Ultra, 16-Core M5 Pro & Production)
 
-Independently cross-tested on [incoai/splash#1088](https://github.com/incoai/splash/pull/1088#issuecomment-7548770358) by Splash contributor `@CarloArpini` under **Metal Shader Validation** (on Apple9, `q8q` is off so all gains come purely from vectorized softmax + the bit-exact tiled/2-pass Block Indexer):
+Independently tested on [incoai/splash#1088](https://github.com/incoai/splash/pull/1088) across three independent setups:
 
-- **Correctness**: All engine tests (`qwen4-kernels`, `bitwise`, `q8-flash-attention`, `paged-attention-plan`, `kernel-selection`) PASS under Shader Validation; **100% bit-exact** `attention-sweep` output digests across all 18 cases.
-- **Full QSA Layer (`Qwen3.8-Flash-Next`)**: **−1.4% to −6.3%** faster across every prefill and verify shape (zero regressions); `252K, R=2048` drops from **`30.50 → 28.57 ms` (−6.3%, indexer −12%)**; standalone sparse attention drops **`18.08 → 17.51 ms` (−3.1%)**.
+- **80-Core Apple M3 Ultra (512 GB, Apple9)** — `@CarloArpini` ([post-fix verification](https://github.com/incoai/splash/pull/1088#issuecomment-7614156763)): On Apple9 (`q8q` off, testing vectorized softmax + tiled/2-pass Block Indexer alone), **`0/195` failures** under concurrent 131K load + **Metal Shader Validation PASS**, **`5/5` bit-exact** 131K `Qwen4-35B-A3B` end-to-end `decode-profile` runs matching `main` (`3.00` tok/cycle), and **−1.4% to −4.4%** faster QSA layers on Flash-Next (`−0.6% to −4.0%` on Qwen4 NVFP4 KV; indexer up to **−10%** at 128K–252K).
+- **16-Core Apple M5 Pro (Apple10)** — `@pseudobacon` ([independent review](https://github.com/incoai/splash/pull/1088#issuecomment-7648697220)): `948/948` `q8_flash_attention` assertions pass (`cosine = 0.999995`), reproducing **`1.471×`** on `Qwen3.8-Flash-Next` 131K prefill (`44.51 → 30.26 ms`), **`1.430×`** on `Qwen4-35B-A3B` 131K prefill (`26.88 → 18.80 ms`), and up to **`1.152×`** on verify.
+- **Production Splash 1.8.1** — `@kelvincht` ([1.8.1 integration](https://github.com/incoai/splash/pull/1088#issuecomment-7672545848)): Running PR `#1088` in production on Splash 1.8.1 for `Qwen4-35B-A3B` (now cleanly rebased onto `2589261` with `_halves` verify split support).
 
 ### 3. Standalone Metal 4 Kernels (`make bench`, Apple M5 Pro, Zero Splash Dependency)
 
